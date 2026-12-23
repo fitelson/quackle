@@ -27,7 +27,15 @@ xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destinati
 ### Installing
 
 - The app is signed for development. **The certificate runs out on 2027-03-24 and the profiles on 2027-03-30.** After that, installed copies should be expected not to open any more. Build and install again before then, on the devices of both players.
-- Both players should get a new version on the same day. The version from December 2026 can also play with the one from May 2026 (tried in a simulation of Game Center), but the old one still has its faults: if both start a game at the same moment, they may go on waiting for each other in two games; it can overwrite a newer move with an old one; and it gives a player only a week for a move.
+- Both players should get a new version on the same day. The version from December 2026 can also play with the one from May 2026 (tried with an earlier form of the online simulation), but the old one still has its faults: if both start a game at the same moment, they may go on waiting for each other in two games; it can overwrite a newer move with an old one; and it gives a player only a week for a move.
+- iPhone: build the app, connect the iPhone by cable and unlock it, and install. The saved game stays on the iPhone. The iPhones of both players are in the profile.
+
+  ```bash
+  xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -configuration Release -destination 'generic/platform=iOS' -derivedDataPath /tmp/scrabble-iphone -allowProvisioningUpdates build
+  xcrun devicectl list devices    # shows the name of the iPhone
+  xcrun devicectl device install app --device "NAME" /tmp/scrabble-iphone/Build/Products/Release-iphoneos/Scrabble.app
+  ```
+
 - Mac: build with `-configuration Release`, quit Scrabble, `rm -rf /Applications/Scrabble.app`, and then `cp -R` the new one there. Copying over the old bundle is not enough, because macOS may go on running the old binary. `sudo` is not needed as long as the bundle belongs to the user.
 - Never keep another copy in /Applications, not even a hidden one: macOS may open that one instead. Nineteen of them had piled up by December 2026.
 
@@ -41,7 +49,22 @@ xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destinati
 - `EngineTests` (26): real games through `QuackleEngine` and the bridge, with restarts, the end of the game, and online games from the deal to the end.
 - Run them in the simulator, not on the Mac: the tests run inside the app, and there that would be the real app with the player's own data.
 - There is one bridge per process, but each engine only waits for its own AI. `launch()` and `tearDown()` in `EngineTests` therefore let the AI finish before the next engine starts. Without that, the tests crashed now and then on a busy computer.
-- Nothing in the project tests the views or Game Center. The online code needs a try with both accounts after a change.
+- Nothing in the project tests the views.
+
+### The online simulation
+
+```bash
+tools/online-simulation/run.sh            # all scenarios, and then six random games: about a minute
+tools/online-simulation/run.sh list       # the scenarios, and what happens in each
+tools/online-simulation/run.sh replyLost  # only this one
+```
+
+- It runs the app's own code, without the views, on several devices of both players in one process. Game Center, iCloud, UserDefaults and the clock have stand-ins, so nothing real is touched. The clock runs 20 times as fast as in reality, and 60 times in the random games.
+- Run it after every change to the online code or to the saving of games. When a new fault turns up, first write a scenario that shows it (`Scenarios.swift`).
+- `Checks.swift` contains what must be true at any moment. For example, no device erases moves, and the saved AI game only grows. These checks run in every scenario and in the random games.
+- In the random games, the players tap at random, and Game Center makes mistakes. A seed does not give exactly the same game again, because the devices run on real threads. If one fails, its log shows what happened.
+- `run.sh` compiles copies of the app's sources with two changes: every device has a bridge of its own, and `FamilyMultiplayer` is not private.
+- The stand-in for Game Center behaves as described under "What Game Center does". The real one may do something else. So after a change, the online code also needs a try with both accounts.
 
 ## Structure
 
@@ -53,6 +76,7 @@ xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destinati
 - `libquackle/`: Quackle, with a few changes (see below)
 - `data/`: the dictionary, the alphabet and the strategy tables
 - `tools/bingo_calib.py`: computes `kBingoQuantile` from the dictionary
+- `tools/online-simulation/`: the online simulation (see above)
 
 ## Engine and bridge
 

@@ -61,6 +61,9 @@ xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble \
 # Tests
 xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble \
   -destination 'platform=iOS Simulator,name=iPhone 17' test
+
+# Online simulation: the online code on several devices, with a stand-in for Game Center
+tools/online-simulation/run.sh
 ```
 
 Installed copies are signed for development and work only until the certificate runs out (now 24 March 2027). [CLAUDE.md](CLAUDE.md) says how to install the app, and explains how it works and why.
@@ -78,7 +81,7 @@ QuackleScrabble/
 QuackleScrabbleTests/ — unit tests, including whole games
 libquackle/       — Quackle's C++ sources, slightly changed
 data/             — dictionary, alphabet and strategy tables
-tools/            — bingo_calib.py, which computes the table for the bingo vocabulary
+tools/            — the online simulation, and bingo_calib.py, which computes the table for the bingo vocabulary
 project.yml       — XcodeGen project description
 ```
 
