@@ -18,16 +18,14 @@ struct OpponentRackView: View {
         }
         .overlay {
             GeometryReader { geo in
-                Color.clear.onAppear {
-                    let frame = geo.frame(in: .named("game"))
-                    engine.opponentRackOrigin = CGPoint(x: frame.midX, y: frame.midY)
-                }
-                .onChange(of: geo.size) {
-                    let frame = geo.frame(in: .named("game"))
+                let frame = geo.frame(in: .named("game"))
+                Color.clear.onChange(of: frame, initial: true) {
                     engine.opponentRackOrigin = CGPoint(x: frame.midX, y: frame.midY)
                 }
             }
         }
         .frame(height: 48)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Opponent's rack, \(count) tiles")
     }
 }

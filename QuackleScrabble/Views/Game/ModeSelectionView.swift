@@ -1,29 +1,55 @@
 import SwiftUI
-import GameKit
 
 struct ModeSelectionView: View {
     @Environment(QuackleEngine.self) var engine
     @Environment(GameCenterManager.self) var gameCenterManager
+    @State private var showReplaceAlert = false
 
     var body: some View {
+        let unfinished = engine.unfinishedAIGame()
+
         VStack(spacing: 24) {
             Text("Scrabble")
                 .font(.system(size: 32, weight: .bold))
 
             VStack(spacing: 14) {
+                if let unfinished {
+                    Button {
+                        engine.switchToAIGame()
+                    } label: {
+                        VStack(spacing: 2) {
+                            HStack {
+                                Image(systemName: "play.fill")
+                                Text("Continue AI Game")
+                            }
+                            .font(.system(size: 18, weight: .semibold))
+                            Text(scores(in: unfinished))
+                                .font(.system(size: 13))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                }
+
                 Button {
-                    engine.startNewGame()
+                    if unfinished == nil {
+                        engine.startNewGame()
+                    } else {
+                        showReplaceAlert = true
+                    }
                 } label: {
                     HStack {
                         Image(systemName: "desktopcomputer")
-                        Text("Play vs AI")
+                        Text("New AI Game")
                     }
                     .font(.system(size: 18, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.blue)
+                .tint(unfinished == nil ? .blue : .gray)
 
                 Button {
                     gameCenterManager.findOrCreateMatch()
@@ -35,7 +61,7 @@ struct ModeSelectionView: View {
                             Text("Finding match...")
                         } else {
                             Image(systemName: "wifi")
-                            Text("Play Online")
+                            Text(gameCenterManager.playOnlineLabel)
                         }
                     }
                     .font(.system(size: 18, weight: .semibold))
@@ -57,17 +83,24 @@ struct ModeSelectionView: View {
                             .foregroundColor(.secondary)
                     }
                 }
-                if let error = engine.errorMessage {
-                    Text(error)
-                        .font(.system(size: 12))
-                        .foregroundColor(.red)
-                }
             }
             .frame(width: 240)
         }
         .padding()
-        #if os(macOS)
-        .frame(width: 500, height: 860)
-        #endif
+        .alert("Start a New AI Game?", isPresented: $showReplaceAlert) {
+            Button("Start New Game", role: .destructive) {
+                engine.startNewGame()
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("Your unfinished game against the AI will be lost.")
+        }
+    }
+
+    /// E.g. "You 120 – AI 98"
+    private func scores(in game: SavedGameState) -> String {
+        game.players.sorted { $0.isHuman && !$1.isHuman }
+            .map { "\($0.name) \($0.score)" }
+            .joined(separator: " \u{2013} ")
     }
 }

@@ -2,6 +2,14 @@ import SwiftUI
 
 struct ScoreboardView: View {
     @Environment(QuackleEngine.self) var engine
+    @Environment(GameCenterManager.self) var gameCenterManager
+
+    /// Whose turn it is in an online game, or what the game is waiting for.
+    private var onlineStatus: String {
+        if engine.isLocalPlayerTurn { return "Your turn" }
+        if gameCenterManager.hasUnsentMove { return "Sending..." }
+        return gameCenterManager.opponentHasJoined ? "Waiting..." : "Waiting for opponent to join"
+    }
 
     var body: some View {
         VStack(spacing: 2) {
@@ -39,7 +47,7 @@ struct ScoreboardView: View {
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.red)
                 } else if engine.gameMode == .multiplayer {
-                    Text(engine.isLocalPlayerTurn ? "Your turn" : "Waiting...")
+                    Text(onlineStatus)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(engine.isLocalPlayerTurn ? .green : .orange)
                 }

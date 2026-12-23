@@ -16,6 +16,11 @@
  *  along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ *  Modified for the QuackleScrabble app:
+ *  2026-03-24: removed an assertion that no two moves in a list are alike.
+ */
+
 #include <algorithm>
 #include <cassert>
 

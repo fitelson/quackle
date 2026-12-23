@@ -5,8 +5,6 @@ struct ContentView: View {
 
     @Environment(GameCenterManager.self) var gameCenterManager
 
-    @Environment(GameHistoryStore.self) var historyStore
-
     var body: some View {
         Group {
             if !engine.isInitialized {
@@ -22,24 +20,48 @@ struct ContentView: View {
                         .font(.system(size: 14))
                         .foregroundColor(.secondary)
 
-                    if let error = engine.errorMessage {
+                    if let error = engine.loadingError {
                         Text(error)
                             .font(.system(size: 13))
                             .foregroundColor(.red)
                     }
                 }
                 .padding()
-                #if os(macOS)
-                .frame(width: 500, height: 860)
-                #endif
             } else if engine.showModeSelection {
                 ModeSelectionView()
-            } else if gameCenterManager.isWaitingForOpponent {
+            } else if engine.isWaitingForOnlineGame {
                 WaitingForOpponentView()
             } else {
                 GameView()
             }
         }
+        .overlay {
+            // The start screen shows on its own button that a match is being looked for.
+            if gameCenterManager.isForfeiting && engine.gameMode == .multiplayer {
+                progress("Leaving match...")
+            } else if gameCenterManager.isFinding && !engine.showModeSelection {
+                progress("Finding match...")
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 400, idealWidth: 500, maxWidth: .infinity,
+               minHeight: 660, idealHeight: 870, maxHeight: .infinity)
+        #endif
+        // Here, and not in GameView, so that a message is seen whichever screen is up.
+        .alert(engine.message?.title ?? "", isPresented: Binding(
+            get: { engine.isInitialized && engine.message != nil },
+            set: { if !$0 { engine.messageWasRead() } }
+        ), presenting: engine.message) { _ in
+            Button("OK") { }
+        } message: { message in
+            Text(message.text)
+        }
+    }
+
+    private func progress(_ text: String) -> some View {
+        ProgressView(text)
+            .padding(20)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -47,6 +69,12 @@ struct GameView: View {
     @Environment(QuackleEngine.self) var engine
     @Environment(GameCenterManager.self) var gameCenterManager
     @Environment(GameHistoryStore.self) var historyStore
+
+    /// Keep asking Game Center for news during an online game.
+    private var shouldPoll: Bool {
+        engine.gameMode == .multiplayer && !engine.isGameOver
+    }
+
     var body: some View {
         @Bindable var engine = engine
 
@@ -61,68 +89,7 @@ struct GameView: View {
 
             Spacer(minLength: 0)
 
-            // Submit/Clear row between board and rack
-            if engine.isExchangeMode {
-                HStack(spacing: 12) {
-                    Button("Confirm Exchange") {
-                        engine.commitExchange()
-                    }
-                    .font(.system(size: 18, weight: .semibold))
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.large)
-                    .disabled(engine.exchangeSelectedIds.isEmpty || !engine.isLocalPlayerTurn || engine.isGameOver)
-
-                    Button("Cancel") {
-                        engine.cancelExchange()
-                    }
-                    .font(.system(size: 16))
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
-            } else if !engine.tentativePlacements.isEmpty {
-                let isHypothetical = engine.gameMode == .multiplayer && !engine.isLocalPlayerTurn
-                HStack(spacing: 12) {
-                    if engine.isTentativeMoveValid {
-                        if isHypothetical {
-                            Text("Score: \(engine.tentativeMoveScore)")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.orange)
-                        } else {
-                            Button {
-                                engine.commitTentativeMove()
-                            } label: {
-                                Text("Submit (\(engine.tentativeMoveScore))")
-                                    .font(.system(size: 20, weight: .bold))
-                                    .fixedSize()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.green)
-                            .controlSize(.large)
-                        }
-                    }
-
-                    Button("Clear") {
-                        engine.clearTentativePlacements()
-                    }
-                    .font(.system(size: 16))
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
-            }
-
-            if engine.isGameOver {
-                VStack(spacing: 2) {
-                    Text("GAME OVER")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(.red)
-                    if let result = engine.gameResultMessage {
-                        Text(result)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.primary)
-                    }
-                }
-            }
+            TurnActionsView()
 
             RackView()
 
@@ -163,9 +130,6 @@ struct GameView: View {
                     .allowsHitTesting(false)
             }
         }
-        #if os(macOS)
-        .frame(width: 500, height: 860)
-        #endif
         .sheet(item: $engine.activeSheet) { sheet in
             switch sheet {
             case .blankPicker:
@@ -201,16 +165,9 @@ struct GameView: View {
                     #endif
             }
         }
-        .alert("Error", isPresented: Binding(
-            get: { engine.errorMessage != nil },
-            set: { if !$0 { engine.errorMessage = nil } }
-        )) {
-            Button("OK") { engine.errorMessage = nil }
-        } message: {
-            Text(engine.errorMessage ?? "")
-        }
-        .task(id: engine.gameMode == .multiplayer && !engine.isGameOver) {
-            let shouldPoll = engine.gameMode == .multiplayer && !engine.isGameOver
+        // The views that notice the end of a drag are going, too.
+        .onDisappear { engine.cancelDrag() }
+        .task(id: shouldPoll) {
             guard shouldPoll else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -218,6 +175,87 @@ struct GameView: View {
                 gameCenterManager.pollForMatchUpdate()
             }
         }
+    }
+}
+
+/// What the player can do with the tiles they have chosen: play, exchange or take them back.
+/// After the game its result is shown here.
+struct TurnActionsView: View {
+    @Environment(QuackleEngine.self) var engine
+
+    var body: some View {
+        // Always as high as the Submit button, so that the board keeps its size and place.
+        submitButton
+            .controlSize(.large)
+            .hidden()
+            .frame(maxWidth: .infinity)
+            .overlay { content }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if engine.isGameOver {
+            VStack(spacing: 2) {
+                Text("GAME OVER")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.red)
+                if let result = engine.gameResultMessage {
+                    Text(result)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.primary)
+                }
+            }
+            .fixedSize()
+        } else if engine.isExchangeMode {
+            HStack(spacing: 12) {
+                Button("Confirm Exchange") {
+                    engine.commitExchange()
+                }
+                .font(.system(size: 18, weight: .semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .disabled(engine.exchangeSelectedIds.isEmpty || !engine.isLocalPlayerTurn)
+
+                Button("Cancel") {
+                    engine.cancelExchange()
+                }
+                .font(.system(size: 16))
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.large)
+        } else if !engine.tentativePlacements.isEmpty {
+            HStack(spacing: 12) {
+                if engine.isTentativeMoveValid {
+                    if engine.gameMode == .multiplayer && !engine.isLocalPlayerTurn {
+                        // The opponent's turn: the player is only trying out a move.
+                        Text("Score: \(engine.tentativeMoveScore)")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundColor(.orange)
+                    } else {
+                        submitButton
+                    }
+                }
+
+                Button("Clear") {
+                    engine.clearTentativePlacements()
+                }
+                .font(.system(size: 16))
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.large)
+        }
+    }
+
+    private var submitButton: some View {
+        Button {
+            engine.commitTentativeMove()
+        } label: {
+            Text("Submit (\(engine.tentativeMoveScore))")
+                .font(.system(size: 20, weight: .bold))
+                .fixedSize()
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.green)
     }
 }
 
@@ -334,6 +372,11 @@ struct HistoryView: View {
     @Environment(QuackleEngine.self) var engine
     @Environment(\.dismiss) var dismiss
 
+    private func isOwn(_ entry: MoveHistoryEntry) -> Bool {
+        // Entries from old versions have no index.
+        entry.playerIndex >= 0 ? entry.playerIndex == engine.localIndex : entry.playerName == "You"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack {
@@ -376,10 +419,10 @@ struct HistoryView: View {
                                     .frame(width: 25, alignment: .leading)
                                 Text(entry.playerName)
                                     .frame(width: 65, alignment: .leading)
-                                    .foregroundColor(entry.playerName == "You" ? .blue : .primary)
+                                    .foregroundColor(isOwn(entry) ? .blue : .primary)
                                 Text(entry.moveDescription)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Text("+\(entry.score)")
+                                Text(String(format: "%+ld", entry.score))
                                     .frame(width: 40, alignment: .trailing)
                                 Text("\(entry.totalScore)")
                                     .frame(width: 45, alignment: .trailing)
@@ -477,7 +520,7 @@ struct WaitingForOpponentView: View {
             Text("Waiting for opponent...")
                 .font(.system(size: 20, weight: .semibold))
 
-            Text("They're making the first move")
+            Text("The board will appear as soon as it arrives.")
                 .font(.system(size: 14))
                 .foregroundColor(.secondary)
 
@@ -493,9 +536,6 @@ struct WaitingForOpponentView: View {
             .padding(.bottom, 40)
         }
         .padding()
-        #if os(macOS)
-        .frame(width: 500, height: 860)
-        #endif
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -585,7 +625,7 @@ struct GameHistoryRow: View {
                 Text("\(game.localScore) – \(game.opponentScore)")
                     .font(.system(size: 16, weight: .semibold))
                     .monospacedDigit()
-                Text(game.result.rawValue)
+                Text(game.resultLabel)
                     .font(.caption.weight(.bold))
                     .foregroundColor(resultColor)
             }
@@ -604,7 +644,7 @@ struct GameHistoryDetailView: View {
                 .font(.headline)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("\(game.result.rawValue) · \(game.isOnline ? "Online" : "vs AI") · \(gameHistoryDateFormatter.string(from: game.date))")
+            Text("\(game.resultLabel) · \(game.isOnline ? "Online" : "vs AI") · \(gameHistoryDateFormatter.string(from: game.date))")
                 .font(.caption)
                 .foregroundColor(.secondary)
 

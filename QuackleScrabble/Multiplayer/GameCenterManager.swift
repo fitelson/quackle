@@ -5,12 +5,34 @@ import Observation
 import UIKit
 #endif
 
-/// The local player's outcome for a terminal (game-ending) submission.
+/// How a game came out for the local player.
 private enum TerminalOutcome: Int, Codable {
     case won, lost, tied
+
+    init(mine: Int, theirs: Int) {
+        self = mine > theirs ? .won : mine < theirs ? .lost : .tied
+    }
+
+    /// As the player is told.
+    var message: String {
+        switch self {
+        case .won: return "You won!"
+        case .lost: return "You lost."
+        case .tied: return "Tie game."
+        }
+    }
+
+    /// As it is kept in Game History.
+    var recorded: GameRecord.Result {
+        switch self {
+        case .won: return .won
+        case .lost: return .lost
+        case .tied: return .tied
+        }
+    }
 }
 
-private struct PendingTurn: Codable {
+private struct PendingTurn: Codable, Equatable {
     let matchID: String
     let data: Data
     /// nil = a normal mid-game turn (endTurn). Non-nil = a terminal end-match
@@ -22,6 +44,11 @@ private struct PendingTurn: Codable {
         self.matchID = matchID
         self.data = data
         self.terminal = terminal
+    }
+
+    /// The game with the unsent move in it.
+    var state: MultiplayerGameState? {
+        try? JSONDecoder().decode(MultiplayerGameState.self, from: data)
     }
 
     enum CodingKeys: String, CodingKey { case matchID, data, terminal }
@@ -51,13 +78,22 @@ private enum FamilyMultiplayer {
         }
     }
 
-    /// EITHER account may create/initiate a game. The "owner" is only the deterministic
-    /// tiebreak KEEPER — the lexicographically-smaller gamePlayerID. If both happen to
-    /// create a seat in a true-simultaneous race, the owner keeps its seat and the
-    /// non-owner yields and joins it, so the two always converge on one game. Decided
-    /// purely from the local ID (zero coordination).
+    /// EITHER account may create/initiate a game. The "owner" only matters if both open one
+    /// at the same moment, so that each waits in a game of their own: then the other player
+    /// leaves theirs and joins the owner's. Decided purely from the local ID (zero coordination).
     static let ownerID = allowedIDs.min() ?? fitelsonID
     static func isOwner(_ playerID: String) -> Bool { playerID == ownerID }
+
+    /// When to look whether the opponent has opened a game too, in seconds after going to one
+    /// that nobody has joined. The owner leaves it to the other player at first: if both looked
+    /// at the same moment, they would just swap places. But the other player may have closed the
+    /// app, or have an old version that does not look.
+    ///
+    /// Do not look more often than necessary. If the opponent has not opened a game, Game Center
+    /// makes a new one, which then has to be withdrawn.
+    static func waitsBeforeLooking(_ playerID: String) -> [TimeInterval] {
+        isOwner(playerID) ? [300, 900] : [5, 30]
+    }
 
     static func displayName(for playerID: String) -> String {
         switch playerID {
@@ -71,6 +107,9 @@ private enum FamilyMultiplayer {
 private enum FamilyMultiplayerError: LocalizedError {
     case unauthorizedAccount
     case unexpectedParticipants
+    case notYourTurn
+    case lastMoveNotSent
+    case noMatchFound
 
     var errorDescription: String? {
         switch self {
@@ -78,6 +117,12 @@ private enum FamilyMultiplayerError: LocalizedError {
             return "Online play is restricted to the two configured Game Center accounts."
         case .unexpectedParticipants:
             return "This online match has unexpected Game Center participants."
+        case .notYourTurn:
+            return "It is not your turn."
+        case .lastMoveNotSent:
+            return "The last move of your previous online game has not been sent yet. Check your internet connection and try again."
+        case .noMatchFound:
+            return "No match was found. Please try again."
         }
     }
 }
@@ -89,17 +134,29 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
     var localPlayerID = ""
     var localDisplayName = ""
     var authError: String?
+    /// The online game to go back to, or the one on screen. Nil once it is over.
     var currentMatch: GKTurnBasedMatch?
-    var isWaitingForOpponent = false
+    private(set) var isFinding = false
+    private(set) var isForfeiting = false
+    /// The player is about to leave the screen that is up, so nothing that the poll finds may
+    /// change it any more.
+    private var isLeaving: Bool { isFinding || isForfeiting }
 
     var canUseMultiplayer: Bool {
         isAuthenticated && FamilyMultiplayer.isAllowed(localPlayerID)
     }
 
-    /// Whether this device's account is the tiebreak "owner"/keeper (see
-    /// FamilyMultiplayer.ownerID). Either account can initiate; the owner just keeps its
-    /// seat when a simultaneous double-create needs to collapse to one game.
-    private var localIsOwner: Bool { FamilyMultiplayer.isOwner(localPlayerID) }
+    var playOnlineLabel: String {
+        currentMatch == nil ? "Play Online" : "Resume Online Game"
+    }
+
+    /// False while the opponent has not joined the online game yet.
+    var opponentHasJoined: Bool {
+        currentMatch.map(isPaired) ?? true
+    }
+
+    /// True while a move has not reached Game Center.
+    var hasUnsentMove: Bool { pendingTurn != nil }
 
     weak var engine: QuackleEngine?
 
@@ -111,6 +168,7 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
     var sharedActiveMatchID: String? {
         get { kvStore.string(forKey: Self.kActiveMatchID) }
         set {
+            guard newValue != sharedActiveMatchID else { return }
             if let newValue {
                 kvStore.set(newValue, forKey: Self.kActiveMatchID)
             } else {
@@ -121,7 +179,14 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
         }
     }
 
+    // MARK: - Signing in
+
+    private var hasSetAuthenticateHandler = false
+
     func authenticate() {
+        guard !hasSetAuthenticateHandler else { return }
+        hasSetAuthenticateHandler = true
+        // Game Center calls this now, and again whenever the player's sign-in changes.
         GKLocalPlayer.local.authenticateHandler = { [weak self] viewController, error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -155,7 +220,9 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
                     self.localPlayerID = player.gamePlayerID
                     self.localDisplayName = player.displayName
                     self.authError = self.canUseMultiplayer ? nil : FamilyMultiplayerError.unauthorizedAccount.localizedDescription
-                    GKLocalPlayer.local.register(self)
+                    // Register only once, or every event would arrive twice.
+                    player.unregisterListener(self)
+                    player.register(self)
                     // (No friends-list usage: matchmaking is auto-match, not direct invite.)
                     // Restore any pending turn data from a previous failed submission
                     if self.pendingTurn == nil {
@@ -173,180 +240,71 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
         }
     }
 
-    // MARK: - Load Active Match (on launch)
+    // MARK: - What a match looks like
 
-    func loadActiveMatch() {
-        guard canUseMultiplayer else { return }
-        Task {
-            do {
-                // One-time recovery from the accumulated stale-match mess (no-op after first run).
-                await self.resetStaleMatchesOnce()
-                // Try to load the shared match ID from iCloud KVS
-                kvStore.synchronize()
-                if let matchID = sharedActiveMatchID {
-                    print("[GameCenter] iCloud KVS has active match: \(matchID)")
-                    do {
-                        let match = try await GKTurnBasedMatch.load(withID: matchID)
-                        let playable = (match.status == .open || match.status == .matching)
-                        let anyQuit = match.participants.contains { $0.matchOutcome == .quit }
-                        // Only adopt a match that's actually a shared game (paired or has
-                        // data). An unpaired/empty seat in KVS is the stale-pointer bug —
-                        // clear it and fall through so we re-run matchmaking.
-                        if playable && !anyQuit && isAllowedMatch(match) && isPairedOrHasData(match) {
-                            self.currentMatch = match
-                            print("[GameCenter] Loaded shared match on launch: \(matchID)")
-                            self.retryPendingTurn()
-                            return
-                        } else {
-                            print("[GameCenter] Shared match not a live shared game (unpaired/finished), clearing")
-                            self.sharedActiveMatchID = nil
-                        }
-                    } catch {
-                        print("[GameCenter] Could not load shared match \(matchID): \(error.localizedDescription)")
-                        self.sharedActiveMatchID = nil
-                    }
-                }
-
-                // Fallback: scan all matches
-                let best = try await bestPlayableMatch()
-                if let best {
-                    self.currentMatch = best
-                    self.sharedActiveMatchID = best.matchID
-                    print("[GameCenter] Found active match on launch: \(best.matchID)")
-                    self.retryPendingTurn()
-                }
-            } catch {
-                print("[GameCenter] loadActiveMatch error: \(error.localizedDescription)")
-            }
-        }
+    private func isLocal(_ participant: GKTurnBasedParticipant) -> Bool {
+        participant.player?.gamePlayerID == localPlayerID
     }
 
-    /// A match worth persisting in iCloud KVS / adopting as the shared game: it has game
-    /// data OR both configured players are resolved participants. A FRESH unpaired
-    /// auto-match seat (opponent slot still nil, no data) is NEITHER — persisting one is
-    /// the bug that locked each device to its own opponent-less game (the "three games").
-    private func isPairedOrHasData(_ m: GKTurnBasedMatch) -> Bool {
-        if let d = m.matchData, !d.isEmpty { return true }
-        let resolved = Set(m.participants.compactMap { $0.player?.gamePlayerID })
-        return m.participants.count >= 2
-            && m.participants.allSatisfy { $0.player != nil }
-            && resolved == FamilyMultiplayer.allowedIDs
+    private func isMyTurn(_ match: GKTurnBasedMatch) -> Bool {
+        match.currentParticipant.map(isLocal) ?? false
     }
 
-    /// GUEST-only: remove the local player's own UNPAIRED, no-data seeking matches so the
-    /// next find(for:) joins the HOST's open seat instead of returning the guest's own
-    /// orphan. Safe ONLY under the host/guest asymmetry — the host never auto-matches into
-    /// the guest's seat, so removing it can't cancel a pairing the host is mid-join on.
-    /// Once the host HAS joined (match becomes paired), it's skipped here and kept.
-    /// remove() is local-only.
-    private func removeOwnUnpairedMatches() async {
-        guard let matches = try? await GKTurnBasedMatch.loadMatches() else { return }
-        for m in matches {
-            let hasData = m.matchData.map { !$0.isEmpty } ?? false
-            let paired = m.participants.allSatisfy { $0.player != nil }
-            let playable = (m.status == .open || m.status == .matching)
-            if playable && !paired && !hasData {
-                print("[GameCenter] Guest removing own unpaired seat \(m.matchID)")
-                try? await m.remove()
-            }
-        }
+    /// Everyone but the local player. This INCLUDES an unresolved auto-match slot
+    /// (player == nil), so that the first turn can be passed to an opponent who has not joined
+    /// yet; isAllowedMatch guarantees no stranger is in the match.
+    private func others(in match: GKTurnBasedMatch) -> [GKTurnBasedParticipant] {
+        match.participants.filter { !isLocal($0) }
     }
 
-    /// ONE-TIME (per device, per reset-version) cleanup to recover from the accumulated
-    /// "three games" mess: remove every match that is NOT a live shared game — abandoned
-    /// unpaired seats (no opponent, no data), ended matches, and quit matches. KEEPS any
-    /// real paired/has-data game in progress. Then clear the stale KVS pointer. Guarded by
-    /// a UserDefaults flag so it runs only once and can't disrupt future live pairings.
-    private func resetStaleMatchesOnce() async {
-        let key = "didResetStaleMatches_v2"
-        guard !UserDefaults.standard.bool(forKey: key) else { return }
-        if let matches = try? await GKTurnBasedMatch.loadMatches() {
-            for m in matches {
-                let ended = m.status == .ended
-                let anyQuit = m.participants.contains { $0.matchOutcome == .quit }
-                if !isPairedOrHasData(m) || ended || anyQuit {
-                    print("[GameCenter] one-time reset: removing stale match \(m.matchID)")
-                    try? await m.remove()
-                }
-            }
-        }
-        sharedActiveMatchID = nil
-        UserDefaults.standard.set(true, forKey: key)
-        print("[GameCenter] one-time stale-match reset complete")
+    /// Whether both players are in the match. If not, it is one of our own that the opponent
+    /// has not joined.
+    private func isPaired(_ match: GKTurnBasedMatch) -> Bool {
+        match.participants.count == 2 && match.participants.allSatisfy { $0.player != nil }
     }
 
-    /// The local player's single canonical open seat. Returns its own playable, allowed,
-    /// UNPAIRED, no-data seat (deterministically the smallest matchID) and REMOVES any
-    /// extras, so (a) repeated taps reuse one seat instead of opening new ones, (b) the
-    /// player's OTHER devices — same Apple ID, same matches in loadMatches() — converge on
-    /// the same seat, and (c) there is exactly ONE seat for the opponent to auto-match into.
-    /// Returns nil if there's no open seat yet (caller then creates one). Removing extra
-    /// UNPAIRED seats is safe: they hold no opponent, so a peer mid-joining a removed one
-    /// simply retries onto the survivor.
-    private func ownerCanonicalSeat() async -> GKTurnBasedMatch? {
-        guard let matches = try? await GKTurnBasedMatch.loadMatches() else { return nil }
-        let seats = matches.filter { m in
-            let hasData = m.matchData.map { !$0.isEmpty } ?? false
-            let paired = m.participants.allSatisfy { $0.player != nil }
-            let playable = (m.status == .open || m.status == .matching)
-            let anyQuit = m.participants.contains { $0.matchOutcome == .quit }
-            return playable && !anyQuit && !paired && !hasData && isAllowedMatch(m)
-        }.sorted { $0.matchID < $1.matchID }
-        guard let canonical = seats.first else { return nil }
-        for extra in seats.dropFirst() {
-            print("[GameCenter] Host consolidating: removing extra seat \(extra.matchID)")
-            try? await extra.remove()
-        }
-        return canonical
+    private func hasData(_ match: GKTurnBasedMatch) -> Bool {
+        !(match.matchData ?? Data()).isEmpty
     }
 
-    /// Loads all matches and returns the best playable match (or nil).
-    /// Used by both loadActiveMatch and findOrCreateMatch for consistent selection.
-    private func bestPlayableMatch() async throws -> GKTurnBasedMatch? {
-        let matches = try await GKTurnBasedMatch.loadMatches()
-        print("[GameCenter] Found \(matches.count) existing matches")
-
-        var best: GKTurnBasedMatch?
-        for match in matches {
-            let hasData = match.matchData != nil && !(match.matchData?.isEmpty ?? true)
-            let anyQuit = match.participants.contains { $0.matchOutcome == .quit }
-            let playable = (match.status == .open || match.status == .matching)
-            print("[GameCenter]   status=\(match.status.rawValue) hasData=\(hasData) anyQuit=\(anyQuit)")
-
-            if !playable || anyQuit || !isAllowedMatch(match) {
-                continue
-            }
-
-            if hasData {
-                if let data = match.matchData,
-                   let state = try? JSONDecoder().decode(MultiplayerGameState.self, from: data),
-                   state.isGameOver {
-                    continue
-                }
-            }
-
-            let fullyPaired = match.participants.allSatisfy { $0.player != nil }
-            if !fullyPaired && !hasData {
-                continue
-            }
-
-            if best == nil || isBetterPlayableMatch(match, than: best!) {
-                best = match
-            }
-        }
-        return best
+    private func state(of match: GKTurnBasedMatch) -> MultiplayerGameState? {
+        guard hasData(match), let data = match.matchData else { return nil }
+        return try? JSONDecoder().decode(MultiplayerGameState.self, from: data)
     }
 
-    private func isBetterPlayableMatch(_ candidate: GKTurnBasedMatch, than existing: GKTurnBasedMatch) -> Bool {
-        let candidateHasData = candidate.matchData != nil && !(candidate.matchData?.isEmpty ?? true)
-        let existingHasData = existing.matchData != nil && !(existing.matchData?.isEmpty ?? true)
-        if candidateHasData != existingHasData { return candidateHasData }
+    /// Whether this player gave the game up, or was put out of it for not moving in time.
+    private func hasLeft(_ participant: GKTurnBasedParticipant) -> Bool {
+        participant.matchOutcome == .quit || participant.matchOutcome == .timeExpired
+    }
 
-        let candidatePaired = candidate.participants.allSatisfy { $0.player != nil }
-        let existingPaired = existing.participants.allSatisfy { $0.player != nil }
-        if candidatePaired != existingPaired { return candidatePaired }
+    private func isLive(_ match: GKTurnBasedMatch) -> Bool {
+        (match.status == .open || match.status == .matching) && !isOver(match)
+    }
 
-        return candidate.matchID < existing.matchID
+    /// Whether the match has ended or one of the players has left it. (In the second case it
+    /// stays open on Game Center until the other player ends it.)
+    private func isClosed(_ match: GKTurnBasedMatch) -> Bool {
+        match.status == .ended || match.participants.contains(where: hasLeft)
+    }
+
+    /// Whether the game is over: the match is closed, or the last move has been made.
+    private func isOver(_ match: GKTurnBasedMatch) -> Bool {
+        isClosed(match) || state(of: match)?.isGameOver == true
+    }
+
+    private func lastTurnDate(_ match: GKTurnBasedMatch) -> Date {
+        match.participants.compactMap(\.lastTurnDate).max() ?? match.creationDate
+    }
+
+    /// True if `match` is the online game the user is in, whether or not it is on screen.
+    private func isActiveMatch(_ match: GKTurnBasedMatch) -> Bool {
+        match.matchID == currentMatch?.matchID || match.matchID == sharedActiveMatchID
+    }
+
+    /// True if this online game is what the user is looking at. Nothing that comes in from Game
+    /// Center may change the screen otherwise: the user may be playing the AI.
+    private func isOnScreen(_ matchID: String) -> Bool {
+        engine?.gameMode == .multiplayer && engine?.showModeSelection == false && currentMatch?.matchID == matchID
     }
 
     private func isAllowedMatch(_ match: GKTurnBasedMatch) -> Bool {
@@ -355,13 +313,11 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
             return false
         }
 
-        if let data = match.matchData, !data.isEmpty,
-           let state = try? JSONDecoder().decode(MultiplayerGameState.self, from: data) {
+        if let state = state(of: match) {
             return isAllowedState(state, resolvedIDs: resolvedIDs)
         }
 
-        let fullyPaired = match.participants.allSatisfy { $0.player != nil }
-        if fullyPaired {
+        if isPaired(match) {
             return resolvedIDs == FamilyMultiplayer.allowedIDs
         }
 
@@ -374,222 +330,328 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
         return knownIDs == FamilyMultiplayer.allowedIDs && knownIDs.contains(localPlayerID)
     }
 
+    // MARK: - Loading matches
+
+    /// Game Center may leave a match's data out until it is asked for. So ask, before taking a
+    /// match for one that has not been dealt yet.
+    private func loadData(of match: GKTurnBasedMatch) async throws {
+        if hasData(match) { return }
+        guard isPaired(match), !isClosed(match) else {
+            // It may really have none, and then Game Center may call that an error.
+            _ = try? await match.loadMatchData()
+            return
+        }
+        for attempt in 0..<3 where !hasData(match) {
+            if attempt > 0 { await pause(seconds: 1) }
+            _ = try await match.loadMatchData()
+        }
+    }
+
+    /// A match as it is on Game Center at this moment. The copy that load(withID:) returns can
+    /// be an old one; loading the data brings all of it up to date.
+    private func fetchMatch(_ matchID: String) async throws -> GKTurnBasedMatch {
+        let match = try await GKTurnBasedMatch.load(withID: matchID)
+        do {
+            _ = try await match.loadMatchData()
+        } catch {
+            guard !isPaired(match) else { throw error }  // as in loadData(of:)
+        }
+        return match
+    }
+
+    /// Ask for a match by itself, because it is missing from the list. The list is not always
+    /// complete. Nil only after three attempts: a single request can fail for other reasons.
+    private func lookForMissing(_ matchID: String) async -> GKTurnBasedMatch? {
+        for attempt in 1...3 {
+            if attempt > 1 { await pause(seconds: 1) }
+            if let match = try? await GKTurnBasedMatch.load(withID: matchID) { return match }
+        }
+        return nil
+    }
+
+    /// All matches between the two of us, with their data unless they are done with.
+    private func loadAllMatches() async throws -> [GKTurnBasedMatch] {
+        kvStore.synchronize()
+        var matches = try await GKTurnBasedMatch.loadMatches()
+        for id in Set([currentMatch?.matchID, sharedActiveMatchID, pendingTurn?.matchID].compactMap { $0 })
+        where !matches.contains(where: { $0.matchID == id }) {
+            if let match = await lookForMissing(id) { matches.append(match) }
+        }
+        matches = matches.filter(isAllowedMatch)
+        for match in matches where !isDone(match) {
+            try await loadData(of: match)
+            print("[GameCenter]   match \(match.matchID): status=\(match.status.rawValue) paired=\(isPaired(match)) hasData=\(hasData(match)) over=\(isOver(match))")
+        }
+        return matches
+    }
+
+    /// Matches that ended while the app was running.
+    private var endedMatchIDs: Set<String> = []
+
+    /// Whether we know that this match is over, even if this copy of it does not say so. Game
+    /// Center can send an old copy, and our own last move may still be on its way there.
+    private func hasSeenEnd(of match: GKTurnBasedMatch) -> Bool {
+        endedMatchIDs.contains(match.matchID) || engine?.historyStore?.contains(match.matchID) == true
+    }
+
+    /// Whether there is nothing left to do about this match. Finished games stay in Game Center's
+    /// list, so there can be many of them.
+    private func isDone(_ match: GKTurnBasedMatch) -> Bool {
+        match.status == .ended && hasSeenEnd(of: match)
+    }
+
+    /// The online game to go back to, if there is one. A game with both players in it comes
+    /// before one that the opponent has not joined. If there are several, take the one played
+    /// last, or the first of those not joined: all devices, of both players, choose the same.
+    private func bestLiveMatch(in matches: [GKTurnBasedMatch]) -> GKTurnBasedMatch? {
+        let candidates = matches.filter {
+            isAllowedMatch($0) && isLive($0) && (isPaired($0) || hasData($0)) && !hasSeenEnd(of: $0)
+        }
+        return candidates.min { a, b in
+            if isPaired(a) != isPaired(b) { return isPaired(a) }
+            if isPaired(a), lastTurnDate(a) != lastTurnDate(b) { return lastTurnDate(a) > lastTurnDate(b) }
+            return a.matchID < b.matchID
+        }
+    }
+
+    /// At launch, and whenever the player signs in: find the online game to go back to, and
+    /// deal with games that ended while the app was not looking. Does not change the screen.
+    func loadActiveMatch() {
+        guard canUseMultiplayer else { return }
+        Task {
+            await waitForEngineInit()
+            do {
+                let matches = try await loadAllMatches()
+                for match in matches where isOver(match) { await finish(match) }
+                if currentMatch == nil, let match = bestLiveMatch(in: matches) {
+                    print("[GameCenter] Found active match: \(match.matchID)")
+                    currentMatch = match
+                    sharedActiveMatchID = match.matchID
+                }
+            } catch {
+                print("[GameCenter] loadActiveMatch error: \(error.localizedDescription)")
+            }
+            retryPendingTurn()
+        }
+    }
+
     // MARK: - Find or Create Match
 
-    var isFinding = false
-
+    /// "Play Online": go to the online game, or start one.
     func findOrCreateMatch() {
         guard canUseMultiplayer else {
-            engine?.errorMessage = FamilyMultiplayerError.unauthorizedAccount.localizedDescription
+            engine?.showError(FamilyMultiplayerError.unauthorizedAccount.localizedDescription)
             return
         }
         guard !isFinding else { return }
         isFinding = true
-
         Task {
-            defer { self.isFinding = false }
+            defer { isFinding = false }
+            // Let a forfeit finish first, and a poll: it may be looking for the opponent's match
+            // itself.
+            while isPolling || isForfeiting { await pause(seconds: 0.2) }
             do {
-                // 1. Check iCloud KVS for a shared match (same-user cross-device sync).
-                // Adopt ONLY a real shared game (paired or has data) — never a fresh
-                // unpaired seat, or each device gets re-stuck on its own empty match.
-                kvStore.synchronize()
-                if let matchID = sharedActiveMatchID {
-                    print("[GameCenter] Checking shared match \(matchID)...")
-                    do {
-                        let match = try await GKTurnBasedMatch.load(withID: matchID)
-                        let playable = (match.status == .open || match.status == .matching)
-                        let anyQuit = match.participants.contains { $0.matchOutcome == .quit }
-                        if playable && !anyQuit && self.isAllowedMatch(match) && self.isPairedOrHasData(match) {
-                            print("[GameCenter]   using shared match from iCloud KVS")
-                            self.handleMatchFound(match)
-                            return
-                        }
-                        print("[GameCenter]   shared match not a live shared game; clearing KVS")
-                        self.sharedActiveMatchID = nil
-                    } catch {
-                        print("[GameCenter]   shared match not loadable: \(error.localizedDescription)")
-                        self.sharedActiveMatchID = nil
-                    }
-                }
-
-                // 2. Reuse an existing PAIRED/has-data match if one exists (bestPlayableMatch
-                // already skips unpaired+no-data seats). handleMatchFound writes KVS (gated).
-                if let match = try await self.bestPlayableMatch() {
-                    print("[GameCenter]   using existing match")
-                    self.handleMatchFound(match)
-                    return
-                }
-
-                // 3. No shared game yet — EITHER of us may create/initiate. Both call
-                // find(for:), which JOINS the opponent's open seat if one exists, else creates
-                // a new one (so the second tapper joins the first's seat). The OWNER reuses
-                // its single canonical seat so it never piles up duplicates; the NON-OWNER
-                // first drops its own stale empty seats so find() prefers joining the owner's.
-                if self.localIsOwner {
-                    if let seat = await self.ownerCanonicalSeat() {
-                        print("[GameCenter] Owner: reusing canonical seat \(seat.matchID)")
-                        self.handleMatchFound(seat)
-                        return
-                    }
-                    print("[GameCenter] Owner: creating/joining via auto-match...")
-                } else {
-                    await self.removeOwnUnpairedMatches()
-                    print("[GameCenter] Non-owner: creating/joining via auto-match...")
-                }
-                let request = GKMatchRequest()
-                request.minPlayers = 2
-                request.maxPlayers = 2
-                let match = try await GKTurnBasedMatch.find(for: request)
-                guard self.isAllowedMatch(match) else {
-                    throw FamilyMultiplayerError.unexpectedParticipants
-                }
-                print("[GameCenter] find(for:) returned \(match.matchID) paired/hasData=\(self.isPairedOrHasData(match))")
-                // handleMatchFound: whoever created a fresh seat initializes it and goes
-                // first; a joiner waits for the opponent's first move. Convergence is
-                // non-destructive: the common case (one starts, the other joins later, or one
-                // taps slightly first) is handled by find() JOINING the opponent's open seat.
-                // We do NOT auto-yield/destroy a seat after the fact — a non-owner can't even
-                // see the owner's unpaired seat (not a participant), and removing a live seat
-                // would wipe an in-progress opening move. A true sub-second simultaneous
-                // double-create that also slips past GameKit's own dedup is rare and resolves
-                // when either player next taps Play Online (find() then joins the other's seat,
-                // or the owner reuses its canonical seat).
-                self.handleMatchFound(match)
+                try await goOnline()
             } catch {
                 print("[GameCenter] Error: \(error.localizedDescription)")
-                self.engine?.errorMessage = "Game Center: \(error.localizedDescription)"
+                engine?.showError("Game Center: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func goOnline() async throws {
+        var matches = try await loadAllMatches()
+
+        if let pending = pendingTurn {
+            // A move that was made on this device has not been sent.
+            let match = matches.first { $0.matchID == pending.matchID }
+            if match == nil {
+                print("[GameCenter] The unsent move belongs to a match that is gone; dropping it")
+                drop(pending, because: "its game is no longer on Game Center")
+            } else if pending.terminal != nil {
+                // It ends its game. That has to be over before there can be another one.
+                await sendPendingTurn(quietly: true)
+                guard pendingTurn == nil else { throw FamilyMultiplayerError.lastMoveNotSent }
+                matches = try await loadAllMatches()
+            } else if let match, isLive(match) {
+                try await open(match)
+                return
+            }
+        }
+
+        for match in matches where isOver(match) && !isActiveMatch(match) { await finish(match) }
+
+        // The game we were in has ended, and the player has not been told: show how.
+        if let ended = matches.first(where: { isOver($0) && isActiveMatch($0) }) {
+            await finish(ended, show: true)
+            return
+        }
+
+        // A game can be in Game History (which is in iCloud) and still be open on Game Center: if
+        // its last move was made on another of our devices, and could not be sent from there. The
+        // opponent is waiting for that move, so do not start another game.
+        for match in matches where isPaired(match) && isLive(match) && hasSeenEnd(of: match) {
+            // (Usually this is just an old copy of the match.)
+            guard let match = try? await fetchMatch(match.matchID), isLive(match) else { continue }
+            endedMatchIDs.remove(match.matchID)
+            engine?.historyStore?.retract(match.matchID)
+            try await open(match)
+            engine?.showNotice("You have finished this game on another device, but your last move has not been sent from there. Open the app on that device, or make the move again here.")
+            return
+        }
+
+        defer { withdrawFromUnjoined(matches) }
+        if let live = bestLiveMatch(in: matches) {
+            try await open(live)
+        } else {
+            try await open(try await findMatch())
+        }
+    }
+
+    /// Ask Game Center for a match. It returns the one that the opponent has opened or, if there
+    /// is none, a new one, which has no data yet.
+    private func findMatch() async throws -> GKTurnBasedMatch {
+        let request = GKMatchRequest()
+        request.minPlayers = 2
+        request.maxPlayers = 2
+        for _ in 1...5 {
+            let match = try await GKTurnBasedMatch.find(for: request)
+            try await loadData(of: match)
+            print("[GameCenter] find(for:) returned \(match.matchID) paired=\(isPaired(match)) hasData=\(hasData(match))")
+            guard isAllowedMatch(match) else { throw FamilyMultiplayerError.unexpectedParticipants }
+            guard isOver(match) else { return match }
+            // The opponent opened this one, but cancelled it before we came. Try again.
+            await end(match)
+        }
+        throw FamilyMultiplayerError.noMatchFound
+    }
+
+    /// The match that the opponent has opened and that we have not joined yet, if there is one.
+    /// `own` is the match of our own that we are waiting in.
+    private func opponentsMatch(besides own: GKTurnBasedMatch) async throws -> GKTurnBasedMatch? {
+        let match = try await findMatch()
+        if match.matchID == own.matchID { return nil }
+        if isPaired(match) { return match }
+        // The opponent has none open, so this is a new one of our own. We do not need another.
+        do {
+            try await withdraw(from: match)
+        } catch {
+            looksForOpponentsMatch = []  // or one more would be left behind each time
+            throw error
+        }
+        return nil
+    }
+
+    /// There are two games between us, because one was started on two devices at the same moment.
+    /// Leave `match`, and go on with `other`.
+    private func moveOn(from match: GKTurnBasedMatch, to other: GKTurnBasedMatch) async throws {
+        if isOnScreen(match.matchID) {
+            try await open(other)
+        } else {
+            // The player has gone to the AI game meanwhile. Do not pull them back.
+            currentMatch = other
+            sharedActiveMatchID = other.matchID
+        }
+        engine?.showNotice("There were two online games between you and \(opponentName(in: other)). You are now both in the same one.")
+        withdrawFromUnjoined([match])
+    }
+
+    /// Give up a match of our own that the opponent has not joined.
+    private func withdraw(from match: GKTurnBasedMatch) async throws {
+        print("[GameCenter] Withdrawing from unjoined match \(match.matchID)")
+        if isMyTurn(match) {
+            // We have not taken the first turn, so the opponent has not been offered this match.
+            // Quitting would pass the turn on, and offer it. So end it instead.
+            for p in match.participants { p.matchOutcome = .tied }
+            do {
+                try await match.endMatchInTurn(withMatch: match.matchData ?? Data())
+            } catch {
+                // Perhaps Game Center does not end a match with an empty seat. Then quit after
+                // all: findMatch ends such a match if the opponent is given it.
+                for p in match.participants { p.matchOutcome = .none }
+                try await match.participantQuitInTurn(with: .quit, nextParticipants: others(in: match),
+                                                      turnTimeout: GKTurnTimeoutNone, match: match.matchData ?? Data())
+            }
+        } else {
+            try await match.participantQuitOutOfTurn(with: .quit)
+        }
+        try? await match.remove()
+    }
+
+    /// Of these matches, give up our own that the opponent has not joined, except for the one
+    /// we are in: they are left over from a tap on another device, or from an old version.
+    private func withdrawFromUnjoined(_ matches: [GKTurnBasedMatch]) {
+        let extra = matches.filter { isLive($0) && !isPaired($0) && !isActiveMatch($0) && $0.matchID != pendingTurn?.matchID }
+        guard !extra.isEmpty, currentMatch != nil else { return }
+        Task {
+            for match in extra {
+                // It may have been joined since.
+                guard let fresh = try? await fetchMatch(match.matchID), !isPaired(fresh), !isActiveMatch(fresh) else { continue }
+                try? await withdraw(from: fresh)
             }
         }
     }
 
     // MARK: - Match Management
 
-    /// Ensures the multiplayer move callback is wired. Called every time we enter
-    /// a multiplayer game, so the callback survives game-mode switches.
-    private func ensureMultiplayerCallback() {
-        guard let engine else { return }
-        print("[GameCenter] Wiring onMultiplayerMoveCommitted callback")
-        engine.onMultiplayerMoveCommitted = { [weak engine, weak self] in
-            guard let engine, let gcm = self else { return }
-            print("[Multiplayer] Move committed, exporting state...")
-            let state = engine.exportMultiplayerState()
-            guard let data = try? JSONEncoder().encode(state) else {
-                print("[Multiplayer] ERROR: Failed to encode state")
-                return
-            }
-            print("[Multiplayer] State encoded: \(data.count) bytes, gameOver=\(engine.isGameOver)")
-            if engine.isGameOver {
-                let localIdx = engine.localPlayerIndex
-                let localScore = state.playerScores[localIdx]
-                let opponentScore = state.playerScores[localIdx == 0 ? 1 : 0]
-                if localScore == opponentScore {
-                    engine.gameResultMessage = "Tie game."
-                    gcm.endMatch(matchData: data, outcome: .tied)
-                } else {
-                    let won = localScore > opponentScore
-                    engine.gameResultMessage = won ? "You won!" : "You lost."
-                    gcm.endMatch(matchData: data, localWon: won)
-                }
-            } else {
-                gcm.submitTurn(matchData: data)
-            }
-        }
-    }
-
-    func handleMatchFound(_ match: GKTurnBasedMatch) {
-        guard isAllowedMatch(match) else {
-            print("[GameCenter] Ignoring match with unexpected participants: \(match.matchID)")
-            if sharedActiveMatchID == match.matchID {
-                sharedActiveMatchID = nil
-            }
-            engine?.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
-            return
-        }
-
-        currentMatch = match
-        lastLoadedData = nil
-        // Only persist a real shared game to KVS — never a fresh unpaired seat (that was
-        // the bug that made each device resume its own opponent-less match forever).
-        if isPairedOrHasData(match) { sharedActiveMatchID = match.matchID }
+    /// Put a match on the screen: deal it if it is new, otherwise continue it.
+    private func open(_ match: GKTurnBasedMatch) async throws {
+        guard isAllowedMatch(match) else { throw FamilyMultiplayerError.unexpectedParticipants }
+        print("[GameCenter] Opening \(match.matchID): isMyTurn=\(isMyTurn(match)) paired=\(isPaired(match)) hasData=\(hasData(match))")
         ensureMultiplayerCallback()
+        behindSince = nil
+        missedPolls = 0
+        let waits = isPaired(match) ? [] : FamilyMultiplayer.waitsBeforeLooking(localPlayerID)
+        looksForOpponentsMatch = waits.map { Date().addingTimeInterval($0) }
 
-        let isMyTurn = match.currentParticipant?.player?.gamePlayerID == localPlayerID
-        let hasData = match.matchData != nil && !(match.matchData?.isEmpty ?? true)
-        print("[GameCenter] Match found: isMyTurn=\(isMyTurn), hasData=\(hasData), participants=\(match.participants.count)")
-        for p in match.participants {
-            print("[GameCenter]   participant: \(p.player?.displayName ?? "?") id=\(p.player?.gamePlayerID ?? "nil")")
-        }
-        print("[GameCenter]   currentParticipant: \(match.currentParticipant?.player?.displayName ?? "?")")
-        print("[GameCenter]   localPlayerID: \(localPlayerID)")
-
-        if let data = match.matchData, !data.isEmpty {
-            do {
-                let state = try JSONDecoder().decode(MultiplayerGameState.self, from: data)
-                print("[GameCenter] Restoring existing game state")
-                self.loadMatchState(state, from: match)
-                return
-            } catch {
-                print("[GameCenter] DECODE FAILED in handleMatchFound: \(error)")
-                self.engine?.errorMessage = "Failed to load game state"
-                return
-            }
-        }
-        // EITHER player may initiate: whoever is the current participant of a fresh seat
-        // (the creator) initializes the game and goes first; a joiner (isMyTurn == false)
-        // waits for the opponent's first move. Convergence is by find() joining the
-        // opponent's open seat at tap time — no after-the-fact seat destruction.
-        if isMyTurn {
-            print("[GameCenter] New match — I go first, initializing game")
-            self.startNewMultiplayerGame(from: match)
+        if let pending = pendingTurn, pending.matchID == match.matchID, let state = pending.state {
+            // Show our own copy, with the move that Game Center does not have yet.
+            currentMatch = match
+            load(state, from: match)
+            lastLoadedData = pending.data
+            retryPendingTurn()
+        } else if let data = match.matchData, !data.isEmpty {
+            let state = try JSONDecoder().decode(MultiplayerGameState.self, from: data)
+            currentMatch = match
+            load(state, from: match)
+        } else if isMyTurn(match) {
+            currentMatch = match
+            deal(match)
         } else {
-            print("[GameCenter] Waiting (opponent's turn, or guest awaiting host's match)")
-            self.isWaitingForOpponent = true
-            self.engine?.gameMode = .multiplayer
-            self.engine?.showModeSelection = false
-            // Clear stale state from any previous game so waiting view shows cleanly
-            self.engine?.board = []
-            self.engine?.rack = []
-            self.engine?.availableRack = []
-            self.engine?.players = []
-            self.engine?.moveHistory = []
-            self.engine?.tentativePlacements = []
-            self.engine?.isGameOver = false
+            currentMatch = match
+            lastLoadedData = nil
+            engine?.showWaitingForOnlineGame()
         }
     }
 
-    private func startNewMultiplayerGame(from match: GKTurnBasedMatch) {
+    /// Deal a new game, and give the opponent the first move.
+    ///
+    /// Game Center does not let anyone join a match until its first turn is over. If whoever
+    /// starts the game also moved first, the opponent could not join while they were thinking,
+    /// and would be given a match of their own. So the first turn is just the deal.
+    private func deal(_ match: GKTurnBasedMatch) {
         guard let engine else { return }
-        let participants = match.participants
-        guard participants.count == 2 else { return }
-
-        let localID = localPlayerID
-        let localName = localDisplayName
-        let expectedOpponentID = FamilyMultiplayer.opponentID(for: localID) ?? ""
-        var opponentName = FamilyMultiplayer.displayName(for: expectedOpponentID)
-        var opponentID = expectedOpponentID
-
-        for p in participants {
-            if let player = p.player, player.gamePlayerID == expectedOpponentID {
-                opponentName = player.displayName
-                opponentID = player.gamePlayerID
-            }
-        }
-
         engine.startMultiplayerGame(
-            player1Name: localName,
-            player2Name: opponentName,
-            localPlayerIndex: 0,
-            player1GameCenterID: localID,
-            player2GameCenterID: opponentID,
+            player1Name: opponentName(in: match),
+            player2Name: localDisplayName,
+            localPlayerIndex: 1,
+            player1GameCenterID: FamilyMultiplayer.opponentID(for: localPlayerID) ?? "",
+            player2GameCenterID: localPlayerID,
             matchID: match.matchID
         )
+        sendCommittedMove()
     }
 
-    private func loadMatchState(_ state: MultiplayerGameState, from match: GKTurnBasedMatch, persistKVS: Bool = true) {
-        guard let engine else { return }
+    private func opponentName(in match: GKTurnBasedMatch) -> String {
+        others(in: match).first?.player?.displayName
+            ?? FamilyMultiplayer.displayName(for: FamilyMultiplayer.opponentID(for: localPlayerID) ?? "")
+    }
+
+    /// The game with the players' current names from Game Center, and which of the two is the
+    /// local player. Nil if it is not a game between the two of us.
+    private func resolve(_ state: MultiplayerGameState, in match: GKTurnBasedMatch) -> (state: MultiplayerGameState, localIndex: Int)? {
         guard isAllowedState(state, resolvedIDs: Set(match.participants.compactMap { $0.player?.gamePlayerID })) else {
-            engine.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
-            return
+            return nil
         }
 
         // Update display names and IDs from resolved match participants.
@@ -617,25 +679,66 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
             }
         }
 
-        guard s.player1GameCenterID == localPlayerID || s.player2GameCenterID == localPlayerID else {
-            engine.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
+        if s.player1GameCenterID == localPlayerID { return (s, 0) }
+        if s.player2GameCenterID == localPlayerID { return (s, 1) }
+        return nil
+    }
+
+    /// Show an online game that is going on.
+    private func load(_ state: MultiplayerGameState, from match: GKTurnBasedMatch) {
+        guard let engine else { return }
+        guard let (state, localIndex) = resolve(state, in: match) else {
+            engine.showError(FamilyMultiplayerError.unexpectedParticipants.localizedDescription)
             return
         }
-
-        let localIndex = (s.player1GameCenterID == localPlayerID) ? 0 : 1
-        engine.loadMultiplayerState(s, localPlayerIndex: localIndex, matchID: match.matchID)
+        engine.loadMultiplayerState(state, localPlayerIndex: localIndex, matchID: match.matchID)
         // Record what we just loaded so the poll doesn't reload identical data.
-        // Centralized here so EVERY load path (handleMatchFound, poll, turn event)
-        // keeps lastLoadedData in sync — otherwise a poll can reload stale
-        // pre-commit data over an in-flight local move.
         lastLoadedData = match.matchData
-        // This is unambiguously THE shared game (both players known, local is a
-        // participant, has data). Persist its ID in iCloud KVS from EVERY live load path so
-        // all of this user's devices (same Apple ID) converge on the one same match —
-        // including when the opponent first joins our previously-unpaired seat. Skipped on
-        // the game-over render path (handleMatchEnded clears KVS right after).
-        if persistKVS { sharedActiveMatchID = match.matchID }
+        // All of this user's devices (same Apple ID) should open this match, so share its ID.
+        // Never the ID of a match that has not been dealt: each device would then stay in its
+        // own empty match, which was once a bug.
+        if hasData(match) { sharedActiveMatchID = match.matchID }
     }
+
+    /// Tracks last-loaded match data to avoid redundant reloads in poll
+    private var lastLoadedData: Data?
+    /// Since when Game Center has been sending a copy of the game that lacks the last move.
+    private var behindSince: Date?
+
+    /// Game Center has sent a copy of the game that is on screen. Show it if it has news.
+    /// `asked`: we have asked for this match by itself.
+    private func receive(_ match: GKTurnBasedMatch, asked: Bool = false) async {
+        // The data may be newer than the rest of this copy, and have the last move in it.
+        if isOver(match) { return await finish(match) }
+        guard let engine, let data = match.matchData, !data.isEmpty else { return }
+        if data == lastLoadedData {
+            behindSince = nil
+            return
+        }
+        guard let state = state(of: match) else {
+            print("[GameCenter] Match data could not be decoded")
+            return
+        }
+        // An answer that Game Center gave before our last move got there does not have that
+        // move. Do not take the move back, unless Game Center goes on saying so, and also says
+        // so when asked for this match by itself.
+        if engine.multiplayerMatchID == match.matchID,
+           let shown = engine.exportMultiplayerState(), state.relation(to: shown) == .older {
+            let since = behindSince ?? Date()
+            behindSince = since
+            print("[GameCenter] This copy of the game is older than the one on screen")
+            guard Date().timeIntervalSince(since) > 30 else { return }
+            if !asked {
+                guard let match = try? await fetchMatch(match.matchID), isOnScreen(match.matchID), !isLeaving else { return }
+                return await receive(match, asked: true)
+            }
+        }
+        print("[GameCenter] Match data changed (\(lastLoadedData?.count ?? 0) → \(data.count) bytes), loading it")
+        behindSince = nil
+        load(state, from: match)
+    }
+
+    // MARK: - Sending moves
 
     /// Pending turn data for retry if submission fails (persisted across app restarts)
     private var pendingTurn: PendingTurn? {
@@ -644,7 +747,6 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
                 UserDefaults.standard.set(data, forKey: "pendingTurn")
             } else {
                 UserDefaults.standard.removeObject(forKey: "pendingTurn")
-                UserDefaults.standard.removeObject(forKey: "pendingTurnData")
             }
         }
     }
@@ -657,253 +759,174 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
         return nil
     }
 
-    /// True while a submitTurn/runTerminalEnd network Task is in flight, so a
-    /// concurrent retry (poll nudge or scenePhase foreground) can't launch a
-    /// duplicate submission racing the same pendingTurn.
-    private var isSubmitting = false
-
-    func submitTurn(matchData: Data) {
-        guard let match = currentMatch else {
-            print("[GameCenter] submitTurn: no current match!")
-            return
-        }
-        guard isAllowedMatch(match) else {
-            engine?.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
-            return
-        }
-        // Persist the move FIRST so it survives an early return / app restart and
-        // gets retried — never drop a committed move before the retry net exists.
-        pendingTurn = PendingTurn(matchID: match.matchID, data: matchData)
-
-        // Next participant(s) = everyone except the local player. This INCLUDES an
-        // unresolved auto-match slot (player == nil) so the OPENING move can be passed
-        // to the not-yet-joined opponent; isAllowedMatch already guarantees no stranger
-        // is in the match. (Filtering by the resolved opponent ID would make the first
-        // move un-sendable until the opponent's GKPlayer resolves.)
-        let nextParticipants = match.participants.filter {
-            $0.player?.gamePlayerID != localPlayerID
-        }
-        print("[GameCenter] submitTurn: \(matchData.count) bytes, nextParticipants=\(nextParticipants.count)")
-        for p in nextParticipants {
-            print("[GameCenter]   next: \(p.player?.displayName ?? "?") id=\(p.player?.gamePlayerID ?? "nil") status=\(p.status.rawValue)")
-        }
-        guard !nextParticipants.isEmpty else {
-            // Opponent participant not resolved yet (e.g. first move of an unaccepted
-            // invite). The move is saved in pendingTurn and will retry automatically.
-            print("[GameCenter] submitTurn: no resolved opponent participant yet — move queued for retry")
-            engine?.errorMessage = "Opponent isn't ready yet — your move is saved and will send automatically."
-            return
-        }
-
-        isSubmitting = true
-        Task {
-            defer { self.isSubmitting = false }
-            var lastError: Error?
-            for attempt in 1...3 {
-                do {
-                    // Re-fetch match for retries to get fresh participant state
-                    let freshMatch = attempt == 1 ? match : try await GKTurnBasedMatch.load(withID: match.matchID)
-                    // Only adopt the refreshed match as current if it's still the active
-                    // game — the user may have switched matches during the backoff.
-                    if attempt > 1, self.currentMatch == nil || self.currentMatch?.matchID == freshMatch.matchID {
-                        self.currentMatch = freshMatch
-                    }
-                    if freshMatch.currentParticipant?.player?.gamePlayerID != self.localPlayerID {
-                        print("[GameCenter] submitTurn attempt \(attempt): turn already advanced; clearing pending turn")
-                        self.pendingTurn = nil
-                        return
-                    }
-                    guard self.isAllowedMatch(freshMatch) else {
-                        throw FamilyMultiplayerError.unexpectedParticipants
-                    }
-                    let freshNext = freshMatch.participants.filter {
-                        $0.player?.gamePlayerID != self.localPlayerID
-                    }
-                    guard !freshNext.isEmpty else {
-                        print("[GameCenter] submitTurn attempt \(attempt): no next participants")
-                        continue
-                    }
-                    try await freshMatch.endTurn(
-                        withNextParticipants: freshNext,
-                        turnTimeout: GKTurnTimeoutDefault,
-                        match: matchData
-                    )
-                    print("[GameCenter] submitTurn: SUCCESS (attempt \(attempt))")
-                    self.pendingTurn = nil
-                    return
-                } catch {
-                    lastError = error
-                    print("[GameCenter] submitTurn attempt \(attempt): FAILED — \(error.localizedDescription)")
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
-                    }
-                }
-            }
-            self.engine?.errorMessage = "Failed to send turn after 3 attempts: \(lastError?.localizedDescription ?? "unknown")"
-        }
+    /// Ensures the multiplayer move callback is wired. Called every time we enter
+    /// a multiplayer game, so the callback survives game-mode switches.
+    private func ensureMultiplayerCallback() {
+        engine?.onMultiplayerMoveCommitted = { [weak self] in self?.sendCommittedMove() }
     }
 
-    /// Retry pending turn submission (called on app foreground and nudged by the poll).
+    /// The local player has moved (or dealt). Send the new position.
+    private func sendCommittedMove() {
+        guard let engine else { return }
+        guard let state = engine.exportMultiplayerState(), let data = try? JSONEncoder().encode(state) else {
+            engine.showError("Your move could not be sent.")
+            return
+        }
+        var terminal: TerminalOutcome?
+        if state.isGameOver {
+            let outcome = TerminalOutcome(mine: state.playerScores[engine.localPlayerIndex],
+                                          theirs: state.playerScores[1 - engine.localPlayerIndex])
+            engine.gameResultMessage = outcome.message
+            terminal = outcome
+        }
+        print("[Multiplayer] Sending \(data.count) bytes, gameOver=\(state.isGameOver)")
+        // Save the move FIRST, so that it survives a failure or an app restart and is retried.
+        // It goes to the match that the game on screen belongs to, whatever currentMatch is.
+        pendingTurn = PendingTurn(matchID: engine.multiplayerMatchID, data: data, terminal: terminal)
+        Task { await sendPendingTurn(quietly: false) }
+    }
+
+    /// Send a move that could not be sent before. Called at launch, when the app comes to the
+    /// foreground, by the poll, and every now and then until it is sent.
     func retryPendingTurn() {
-        guard let pendingTurn else { return }
-        // A submission is already running — don't launch a duplicate racing the same move.
-        guard !isSubmitting else { return }
-        // Transient !canUseMultiplayer (e.g. a Game Center sign-out blip) must NOT drop
-        // the queued move — keep it and retry once we're authorized again.
-        guard canUseMultiplayer else {
-            print("[GameCenter] retryPendingTurn: not authorized right now — keeping pending move")
+        Task { await sendPendingTurn(quietly: true) }
+    }
+
+    /// The submission that is going on, if any: there must never be two at the same time.
+    private var sending: Task<Void, Never>?
+    /// The next attempt after a failed one. The player may be in the AI game, with no poll.
+    private var nextAttempt: Task<Void, Never>?
+
+    /// Send the pending turn, or wait for a submission that is already going on. If it fails,
+    /// `pendingTurn` stays. `quietly`: do not bother the player with the failure.
+    private func sendPendingTurn(quietly: Bool) async {
+        if let sending { return await sending.value }
+        // Not signed in (perhaps for a moment only): keep the move for later.
+        guard pendingTurn != nil, canUseMultiplayer else { return }
+        let task = Task {
+            var tried: PendingTurn?
+            // Once more if there is a new one by now, of another game.
+            while let pending = pendingTurn, pending != tried {
+                await send(pending, quietly: quietly)
+                tried = pending
+            }
+            sending = nil
+            nextAttempt?.cancel()
+            guard pendingTurn != nil else { return }
+            nextAttempt = Task {
+                await pause(seconds: 10)
+                if !Task.isCancelled { retryPendingTurn() }
+            }
+        }
+        sending = task
+        await task.value
+    }
+
+    private func send(_ pending: PendingTurn, quietly: Bool) async {
+        guard let ours = pending.state else {
+            pendingTurn = nil
             return
         }
-        // Only retry the pending move for the match we're actually in (or none) — don't
-        // pull a non-active match into the engine.
-        guard currentMatch == nil || currentMatch?.matchID == pendingTurn.matchID else {
-            print("[GameCenter] retryPendingTurn: pending is for a non-active match; deferring")
-            return
-        }
-        print("[GameCenter] Retrying pending turn submission for \(pendingTurn.matchID)...")
-        Task {
+        var lastError: Error?
+        for attempt in 1...3 {
+            if attempt > 1 { await pause(seconds: Double(attempt - 1) * 2) }
             do {
-                let match = try await GKTurnBasedMatch.load(withID: pendingTurn.matchID)
-                guard self.isAllowedMatch(match) else {
-                    print("[GameCenter] pending turn match has unexpected participants; clearing")
-                    self.pendingTurn = nil
+                let match = try await fetchMatch(pending.matchID)
+                // Dropped in the meantime, because the game has ended.
+                guard pendingTurn == pending else { return }
+                guard isAllowedMatch(match) else { throw FamilyMultiplayerError.unexpectedParticipants }
+
+                // Game Center lets the player whose turn it is replace the whole game, so make
+                // sure that ours has all the moves that are there. The move may also have
+                // arrived earlier, even though we were told that it had failed.
+                let relation = state(of: match).map { ours.relation(to: $0) } ?? .newer
+
+                if pending.terminal == nil ? isOver(match) : isClosed(match) {
+                    // Either our last move did arrive, or the game had ended before it: the
+                    // opponent has given up, say, or it was finished on another of our devices.
+                    print("[GameCenter] send: match is over")
+                    if pending.terminal != nil, relation == .same { forget(pending.matchID) } else { await finish(match) }
+                    if pendingTurn == pending { pendingTurn = nil }
                     return
                 }
-                self.currentMatch = match
-                if let terminal = pendingTurn.terminal {
-                    // Terminal end: the ONLY success is status == .ended. If the turn
-                    // advanced but the match is still open, the end didn't land — keep
-                    // the pending so it retries; do NOT drop the outcome.
-                    if match.status == .ended {
-                        print("[GameCenter] pending terminal already applied (match ended); clearing")
-                        self.pendingTurn = nil
-                        self.sharedActiveMatchID = nil
-                    } else if match.currentParticipant?.player?.gamePlayerID == self.localPlayerID {
-                        self.runTerminalEnd(matchData: pendingTurn.data, terminal: terminal)
+
+                if relation == .different {
+                    print("[GameCenter] send: the game has gone on without this move; dropping it")
+                    drop(pending, because: "the game had already gone on without it")
+                    if isOnScreen(match.matchID) { await receive(match) }
+                    return
+                }
+                let hasArrived = relation == .older || (relation == .same && pending.terminal == nil)
+                if !hasArrived {
+                    guard isMyTurn(match) else { throw FamilyMultiplayerError.notYourTurn }
+                    if let terminal = pending.terminal {
+                        applyOutcomes(terminal, to: match)
+                        try await match.endMatchInTurn(withMatch: pending.data)
                     } else {
-                        print("[GameCenter] pending terminal: turn advanced but match still open — keeping for retry")
+                        // No time limit: by default a player who does not move for a week is out.
+                        try await match.endTurn(
+                            withNextParticipants: others(in: match),
+                            turnTimeout: GKTurnTimeoutNone,
+                            match: pending.data
+                        )
                     }
+                }
+                print("[GameCenter] send: SUCCESS (attempt \(attempt), hasArrived=\(hasArrived))")
+                if pendingTurn == pending { pendingTurn = nil }
+                if pending.terminal != nil {
+                    forget(pending.matchID)
                     return
                 }
-                // Non-terminal turn: if the turn already advanced, our move landed.
-                if match.currentParticipant?.player?.gamePlayerID != self.localPlayerID {
-                    print("[GameCenter] pending turn already submitted or no longer local turn; clearing")
-                    self.pendingTurn = nil
-                    return
+                // The player may have gone on to another match meanwhile.
+                if currentMatch == nil || currentMatch?.matchID == pending.matchID { sharedActiveMatchID = pending.matchID }
+                if isOnScreen(pending.matchID) {
+                    currentMatch = match
+                    lastLoadedData = pending.data  // the poll need not load our own move
+                    behindSince = nil
+                    if hasArrived { await receive(match) }  // with the opponent's answer, perhaps
                 }
-                self.submitTurn(matchData: pendingTurn.data)
+                return
             } catch {
-                print("[GameCenter] retryPendingTurn failed: \(error.localizedDescription)")
+                lastError = error
+                print("[GameCenter] send attempt \(attempt): FAILED — \(error.localizedDescription)")
             }
+        }
+        if !quietly {
+            let what = ours.moveHistory.isEmpty ? "The new game" : "Your move"
+            engine?.showError("\(what) could not be sent yet. It is saved, and the app will keep trying. (\(lastError?.localizedDescription ?? "Unknown error"))")
         }
     }
 
-    func endMatch(matchData: Data, localWon: Bool? = nil, outcome: GKTurnBasedMatch.Outcome? = nil) {
-        let terminal: TerminalOutcome
-        if outcome == .tied {
-            terminal = .tied
-        } else if let localWon {
-            terminal = localWon ? .won : .lost
-        } else {
-            terminal = .tied
-        }
-        runTerminalEnd(matchData: matchData, terminal: terminal)
-    }
-
-    /// Persist a terminal end-match submission *before* the network call and retry
-    /// it (mirrors submitTurn) so a transient failure cannot permanently lose the
-    /// game-deciding move. Clears state only on confirmed success.
-    private func runTerminalEnd(matchData: Data, terminal: TerminalOutcome) {
-        guard let match = currentMatch else { return }
-        guard isAllowedMatch(match) else {
-            engine?.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
-            return
-        }
-        pendingTurn = PendingTurn(matchID: match.matchID, data: matchData, terminal: terminal)
-
-        isSubmitting = true
-        Task {
-            defer { self.isSubmitting = false }
-            var lastError: Error?
-            for attempt in 1...3 {
-                do {
-                    let fresh = attempt == 1 ? match : try await GKTurnBasedMatch.load(withID: match.matchID)
-                    // Only adopt the refreshed match as current if it's still the active
-                    // game (the user may have switched away during the backoff).
-                    if self.currentMatch == nil || self.currentMatch?.matchID == fresh.matchID {
-                        self.currentMatch = fresh
-                    }
-                    guard self.isAllowedMatch(fresh) else {
-                        throw FamilyMultiplayerError.unexpectedParticipants
-                    }
-                    // Already ended (a prior attempt or the opponent ended it) → success.
-                    if fresh.status == .ended {
-                        print("[GameCenter] endMatch: already ended; treating as success")
-                        self.finishTerminalSuccess()
-                        return
-                    }
-                    // Must be our turn to end in-turn. If the turn advanced while the
-                    // match is still open (e.g. opponent timeout) our terminal end did
-                    // NOT land — do NOT treat this as success (that would strand the
-                    // opponent on a never-ended match with no outcomes written). Keep
-                    // pendingTurn/currentMatch and surface the anomaly; a later
-                    // retryPendingTurn (or the opponent's own end) resolves it.
-                    guard fresh.currentParticipant?.player?.gamePlayerID == self.localPlayerID else {
-                        print("[GameCenter] endMatch attempt \(attempt): turn advanced but match still open — keeping pending terminal")
-                        self.engine?.errorMessage = "Couldn't finalize the game end yet — it will retry."
-                        return
-                    }
-                    self.applyOutcomes(terminal, to: fresh)
-                    try await fresh.endMatchInTurn(withMatch: matchData)
-                    print("[GameCenter] endMatch: SUCCESS (attempt \(attempt))")
-                    self.finishTerminalSuccess()
-                    return
-                } catch {
-                    lastError = error
-                    print("[GameCenter] endMatch attempt \(attempt): FAILED — \(error.localizedDescription)")
-                    if attempt < 3 {
-                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
-                    }
-                }
-            }
-            // All attempts failed — keep pendingTurn so retryPendingTurn re-tries later.
-            self.engine?.errorMessage = "Failed to end match after 3 attempts: \(lastError?.localizedDescription ?? "unknown")"
-            self.isWaitingForOpponent = false
-        }
+    /// Give up an unsent move, and tell the player.
+    private func drop(_ pending: PendingTurn, because reason: String) {
+        if pendingTurn == pending { pendingTurn = nil }
+        // If it was the last move, the engine has put the game in Game History.
+        if pending.terminal != nil { engine?.historyStore?.retract(pending.matchID) }
+        // (If it was only the deal, nothing is lost.)
+        guard pending.state?.moveHistory.isEmpty == false else { return }
+        engine?.showNotice("Your last move on this device was not sent, because \(reason).")
     }
 
     private func applyOutcomes(_ terminal: TerminalOutcome, to match: GKTurnBasedMatch) {
-        for p in match.participants {
-            let isLocal = p.player?.gamePlayerID == localPlayerID
+        for p in match.participants where !hasLeft(p) {
             switch terminal {
             case .tied: p.matchOutcome = .tied
-            case .won:  p.matchOutcome = isLocal ? .won : .lost
-            case .lost: p.matchOutcome = isLocal ? .lost : .won
+            case .won:  p.matchOutcome = isLocal(p) ? .won : .lost
+            case .lost: p.matchOutcome = isLocal(p) ? .lost : .won
             }
         }
     }
 
-    private func finishTerminalSuccess() {
-        self.pendingTurn = nil
-        self.currentMatch = nil
-        self.sharedActiveMatchID = nil
-        self.isWaitingForOpponent = false
+    /// This match is over: it is no longer the one to go back to.
+    private func forget(_ matchID: String) {
+        endedMatchIDs.insert(matchID)
+        if currentMatch?.matchID == matchID { currentMatch = nil }
+        if sharedActiveMatchID == matchID { sharedActiveMatchID = nil }
+        if pendingTurn?.matchID == matchID { pendingTurn = nil }
     }
 
-    /// True if `match` is the game the user is actually in. Events for any *other*
-    /// allowlisted match (a coexisting/orphaned/cross-device duplicate) must not
-    /// hijack or tear down the visible game.
-    private func isActiveMatch(_ match: GKTurnBasedMatch) -> Bool {
-        match.matchID == currentMatch?.matchID || match.matchID == sharedActiveMatchID
-    }
-
-    /// As `isActiveMatch`, but also accepts an event when there is no active game
-    /// yet (bootstrap) — e.g. the opponent moved first and we haven't loaded a
-    /// match on this launch. Excludes the game-over state so a stray event can't
-    /// bootstrap-hijack a finished board the user is still viewing.
-    private func isActiveOrBootstrap(_ match: GKTurnBasedMatch) -> Bool {
-        if isActiveMatch(match) { return true }
-        return currentMatch == nil && sharedActiveMatchID == nil && engine?.isGameOver != true
+    private func pause(seconds: Double) async {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
     /// Wait (briefly) for the engine's bridge init to complete before restoring a
@@ -912,151 +935,149 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
     private func waitForEngineInit() async {
         var waited = 0
         while engine?.isInitialized != true && waited < 50 {
-            try? await Task.sleep(nanoseconds: 100_000_000)  // 0.1s, up to ~5s
+            await pause(seconds: 0.1)  // up to ~5s
             waited += 1
         }
     }
 
+    // MARK: - Forfeit
+
+    /// Give up the game on screen, or withdraw it if the opponent has not joined it.
     func forfeitMatch() {
-        guard let match = currentMatch else { return }
-        guard isAllowedMatch(match) else {
-            engine?.errorMessage = FamilyMultiplayerError.unexpectedParticipants.localizedDescription
-            return
-        }
-
+        guard let engine, engine.loadedGame == .online, !isForfeiting else { return }
+        let matchID = engine.multiplayerMatchID
+        isForfeiting = true
         Task {
+            defer { isForfeiting = false }
             do {
-                // Refresh match to get latest participant/turn state
-                let fresh = try await GKTurnBasedMatch.load(withID: match.matchID)
-                guard self.isAllowedMatch(fresh) else {
-                    throw FamilyMultiplayerError.unexpectedParticipants
+                let match = try await fetchMatch(matchID)
+                guard isAllowedMatch(match) else { throw FamilyMultiplayerError.unexpectedParticipants }
+                if isOver(match) {
+                    // The opponent has given up first, or the game was forfeited on another device.
+                    await finish(match)
+                    return
                 }
-                let isMyTurn = fresh.currentParticipant?.player?.gamePlayerID == localPlayerID
-                print("[GameCenter] forfeit: isMyTurn=\(isMyTurn), status=\(fresh.status.rawValue)")
-
-                if isMyTurn {
-                    let nextParticipants = fresh.participants.filter {
-                        $0.player?.gamePlayerID != self.localPlayerID
-                    }
-                    try await fresh.participantQuitInTurn(
-                        with: .quit,
-                        nextParticipants: nextParticipants,
-                        turnTimeout: GKTurnTimeoutDefault,
-                        match: fresh.matchData ?? Data()
-                    )
+                if !isPaired(match) {
+                    try await withdraw(from: match)
                 } else {
-                    try await fresh.participantQuitOutOfTurn(with: .quit)
+                    if isMyTurn(match) {
+                        try await match.participantQuitInTurn(
+                            with: .quit,
+                            nextParticipants: others(in: match),
+                            turnTimeout: GKTurnTimeoutNone,
+                            match: match.matchData ?? Data()
+                        )
+                    } else {
+                        try await match.participantQuitOutOfTurn(with: .quit)
+                    }
+                    if wasPlayed(match) { archive(match, outcome: .lost, forfeited: true) }
                 }
                 print("[GameCenter] forfeit: SUCCESS")
-                self.pendingTurn = nil
-                self.leaveMultiplayerToModeSelection(preserveMatch: false)
+                let wasOnScreen = isOnScreen(matchID)
+                forget(matchID)
+                if wasOnScreen { leaveMultiplayerToModeSelection(preserveMatch: false) }
             } catch {
                 print("[GameCenter] forfeit FAILED: \(error.localizedDescription)")
-                self.engine?.errorMessage = "Failed to forfeit: \(error.localizedDescription)"
+                engine.showError("Failed to forfeit: \(error.localizedDescription)")
             }
         }
     }
 
-    /// Tracks last-loaded match data to avoid redundant reloads in poll
-    private var lastLoadedData: Data?
-
     // MARK: - Polling
 
+    private var isPolling = false
+    /// Polls in a row whose answer did not include the match on screen.
+    private var missedPolls = 0
+    /// When to look whether the opponent has opened a game too (see waitsBeforeLooking).
+    private var looksForOpponentsMatch: [Date] = []
+
+    /// Ask Game Center for news of the game on screen. Called every 3 seconds.
     func pollForMatchUpdate() {
-        guard let match = currentMatch else { return }
+        guard let matchID = currentMatch?.matchID, !isPolling, !isLeaving else { return }
+        isPolling = true
         Task {
+            defer { isPolling = false }
             do {
                 // Use loadMatches() instead of load(withID:) to avoid stale cached data
                 let matches = try await GKTurnBasedMatch.loadMatches()
-                // The active match may have changed while this poll awaited — if so,
-                // this poll is stale; don't act on it (avoids clobbering the new game).
-                guard self.currentMatch?.matchID == match.matchID else {
-                    print("[GameCenter] poll: active match changed mid-poll — discarding stale result")
-                    return
-                }
-                guard let refreshed = matches.first(where: { $0.matchID == match.matchID }) else {
-                    print("[GameCenter] poll: match not found in loadMatches() — navigating away")
-                    self.isWaitingForOpponent = false
-                    self.currentMatch = nil
-                    self.pendingTurn = nil
-                    self.sharedActiveMatchID = nil
-                    self.engine?.isGameOver = false
-                    self.engine?.showModeSelection = true
-                    return
-                }
-                guard self.isAllowedMatch(refreshed) else {
-                    print("[GameCenter] poll: match has unexpected participants — navigating away")
-                    self.isWaitingForOpponent = false
-                    self.currentMatch = nil
-                    self.pendingTurn = nil
-                    self.sharedActiveMatchID = nil
-                    self.engine?.showModeSelection = true
-                    return
-                }
-                self.currentMatch = refreshed
-                let currentTurn = refreshed.currentParticipant?.player?.gamePlayerID ?? "nil"
-                print("[GameCenter] poll: dataSize=\(refreshed.matchData?.count ?? 0), currentTurn=\(currentTurn), local=\(self.localPlayerID), waiting=\(self.isWaitingForOpponent), status=\(refreshed.status.rawValue)")
-
-                // Check if match ended (opponent forfeited or match otherwise closed)
-                if refreshed.status != .open && refreshed.status != .matching {
-                    print("[GameCenter] poll: match is no longer open (status=\(refreshed.status.rawValue))")
-                    self.handleMatchEnded(refreshed)
-                    return
-                }
-
-                // Check if opponent quit (participant outcome)
-                let opponentQuit = refreshed.participants.contains { p in
-                    p.player != nil && p.player?.gamePlayerID != self.localPlayerID && p.matchOutcome == .quit
-                }
-                if opponentQuit {
-                    print("[GameCenter] poll: opponent has quit")
-                    self.handleMatchEnded(refreshed)
-                    return
-                }
-
-                // Don't clobber an in-flight local move: while we have a pending
-                // submission for THIS match, the server still holds pre-commit data
-                // and reloading it would erase our move and re-enable "Your turn".
-                // Identity-scoped so a stale pending for a different match can't
-                // freeze the visible match's polling.
-                if let pending = self.pendingTurn, pending.matchID == refreshed.matchID {
-                    // Don't reload (would clobber our in-flight local move), but nudge
-                    // the pending submission so a foregrounded session self-heals — e.g.
-                    // we submitted the opening move before the opponent accepted the
-                    // invite, and they've now resolved. retryPendingTurn no-ops if a
-                    // submission is already running (isSubmitting guard).
-                    print("[GameCenter] poll: pending submission for this match — nudging retry instead of reloading")
-                    self.retryPendingTurn()
-                    return
-                }
-
-                guard let data = refreshed.matchData, !data.isEmpty else {
-                    print("[GameCenter] poll: no match data yet")
-                    return
-                }
-
-                // Skip if data hasn't changed since last load
-                if data == self.lastLoadedData && !self.isWaitingForOpponent {
-                    return
-                }
-
-                let state: MultiplayerGameState
-                do {
-                    state = try JSONDecoder().decode(MultiplayerGameState.self, from: data)
-                } catch {
-                    print("[GameCenter] poll: DECODE FAILED — \(error)")
-                    return
-                }
-
-                // Data changed — reload state (covers opponent moves, same-player
-                // moves from another device, and waiting-for-first-move)
-                print("[GameCenter] poll: data changed (\(self.lastLoadedData?.count ?? 0) → \(data.count)), loading state")
-                self.isWaitingForOpponent = false
-                self.lastLoadedData = data
-                self.loadMatchState(state, from: refreshed)
+                // The player may have left this game while we were waiting for the answer.
+                guard isOnScreen(matchID), !isLeaving else { return }
+                try await update(matchID, from: matches)
             } catch {
                 print("[GameCenter] poll error: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func update(_ matchID: String, from matches: [GKTurnBasedMatch]) async throws {
+        var found = matches.first { $0.matchID == matchID }
+        if found == nil {
+            // Perhaps the answer was incomplete. Only believe it after several in a row, and
+            // after asking for this match by itself.
+            missedPolls += 1
+            print("[GameCenter] poll: match not found in loadMatches() (\(missedPolls) in a row)")
+            guard missedPolls >= 3 else { return }
+            found = await lookForMissing(matchID)
+            guard isOnScreen(matchID), !isLeaving else { return }
+        } else {
+            missedPolls = 0
+        }
+        guard let match = found else {
+            leaveMultiplayerToModeSelection(preserveMatch: false)
+            engine?.showNotice("This online game is no longer on Game Center.")
+            return
+        }
+        guard isAllowedMatch(match) else {
+            print("[GameCenter] poll: match has unexpected participants — navigating away")
+            leaveMultiplayerToModeSelection(preserveMatch: false)
+            engine?.showError(FamilyMultiplayerError.unexpectedParticipants.localizedDescription)
+            return
+        }
+
+        currentMatch = match
+        if isOver(match) {
+            await finish(match)
+            return
+        }
+
+        // While our own move is still on its way, the copy on Game Center does not have it.
+        // Loading that copy would take the move back, so send the move again instead.
+        if pendingTurn?.matchID == matchID {
+            print("[GameCenter] poll: move not sent yet — retrying instead of reloading")
+            retryPendingTurn()
+            return
+        }
+
+        // There is another game with both of us in it, and this one has no opponent in it or was
+        // played less recently: go there. Otherwise each player might wait in a different game.
+        // (Each has joined the other's, say, or this one was started on another of our devices.)
+        if let other = bestLiveMatch(in: matches + [match]), other.matchID != matchID, isPaired(other) {
+            print("[GameCenter] poll: moving on to \(other.matchID)")
+            try await loadData(of: other)
+            guard isOnScreen(matchID), !isLeaving else { return }
+            try await moveOn(from: match, to: other)
+            return
+        }
+
+        if !isPaired(match), let next = looksForOpponentsMatch.first, next <= Date() {
+            looksForOpponentsMatch.removeFirst()
+            await lookForOpponentsMatch(besides: match)
+            return
+        }
+
+        try await loadData(of: match)
+        guard isOnScreen(matchID), !isLeaving else { return }
+        await receive(match)
+    }
+
+    /// We are waiting in a game of our own. If both players tapped Play Online at the same
+    /// moment, the opponent is waiting in another one: then join that.
+    private func lookForOpponentsMatch(besides own: GKTurnBasedMatch) async {
+        print("[GameCenter] Nobody has joined yet — checking whether the opponent opened a game too")
+        do {
+            if let theirs = try await opponentsMatch(besides: own) { try await moveOn(from: own, to: theirs) }
+        } catch {
+            print("[GameCenter] could not check for the opponent's game: \(error.localizedDescription)")
         }
     }
 
@@ -1065,8 +1086,7 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
     nonisolated func player(_ player: GKPlayer, receivedTurnEventFor match: GKTurnBasedMatch, didBecomeActive: Bool) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let hasData = match.matchData != nil && !(match.matchData?.isEmpty ?? true)
-            print("[GameCenter] receivedTurnEvent: didBecomeActive=\(didBecomeActive), hasData=\(hasData), dataSize=\(match.matchData?.count ?? 0)")
+            print("[GameCenter] receivedTurnEvent: didBecomeActive=\(didBecomeActive), dataSize=\(match.matchData?.count ?? 0)")
             guard self.canUseMultiplayer, self.isAllowedMatch(match) else {
                 print("[GameCenter] receivedTurnEvent: ignoring unexpected match \(match.matchID)")
                 return
@@ -1078,34 +1098,21 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
                 print("[GameCenter] receivedTurnEvent: engine still not initialized after wait — ignoring")
                 return
             }
-            // Only the active game (or first-game bootstrap) may take over the
-            // engine. An event for a coexisting/duplicate match must not hijack
-            // the visible game — assigning currentMatch IS the hijack.
-            guard self.isActiveOrBootstrap(match) else {
-                print("[GameCenter] receivedTurnEvent: ignoring non-active match \(match.matchID)")
+            if self.isOver(match) {
+                await self.finish(match)
                 return
             }
-
-            // Only take over the engine if we're actually in / awaiting a multiplayer
-            // game. Assigning currentMatch IS the hijack surface, so do NOT install a
-            // non-active match as current when we're in AI mode / on mode selection.
-            guard self.engine?.gameMode == .multiplayer || self.isWaitingForOpponent else {
-                print("[GameCenter] receivedTurnEvent: not in multiplayer mode, ignoring event")
+            // Only the online game on screen is updated. If the player is doing something else,
+            // the news will be there when they come back to the game.
+            guard self.isOnScreen(match.matchID) else {
+                print("[GameCenter] receivedTurnEvent: \(match.matchID) is not on screen, ignoring event")
                 return
             }
             self.currentMatch = match
-
-            if let data = match.matchData, !data.isEmpty {
-                do {
-                    let state = try JSONDecoder().decode(MultiplayerGameState.self, from: data)
-                    print("[GameCenter] receivedTurnEvent: decoded state, currentPlayer=\(state.currentPlayerIndex)")
-                    self.isWaitingForOpponent = false
-                    self.loadMatchState(state, from: match)
-                } catch {
-                    print("[GameCenter] receivedTurnEvent: DECODE FAILED — \(error)")
-                }
+            if self.pendingTurn?.matchID == match.matchID {
+                self.retryPendingTurn()  // as in the poll
             } else {
-                print("[GameCenter] receivedTurnEvent: no match data, ignoring")
+                await self.receive(match)
             }
         }
     }
@@ -1115,93 +1122,164 @@ class GameCenterManager: NSObject, GKLocalPlayerListener {
             guard let self else { return }
             print("[GameCenter] matchEnded callback, status=\(match.status.rawValue)")
             guard self.canUseMultiplayer, self.isAllowedMatch(match) else { return }
-            // Only tear down for the match we're actually in — a matchEnded for a
-            // stale/duplicate match must not clobber the active game's state.
-            guard self.isActiveMatch(match) else {
-                print("[GameCenter] matchEnded: ignoring non-active match \(match.matchID)")
-                return
-            }
             await self.waitForEngineInit()
             guard self.engine?.isInitialized == true else {
                 print("[GameCenter] matchEnded: engine still not initialized after wait — ignoring")
                 return
             }
-            self.currentMatch = match
-            guard self.engine?.gameMode == .multiplayer || self.isWaitingForOpponent else { return }
-            self.handleMatchEnded(match)
+            await self.finish(match)
         }
     }
 
     // MARK: - Match End Handling
 
-    private func handleMatchEnded(_ match: GKTurnBasedMatch) {
-        let opponentQuit = match.participants.contains { p in
-            p.player != nil && p.player?.gamePlayerID != self.localPlayerID && p.matchOutcome == .quit
+    /// Matches that `finish` is busy with: the poll and an event can report the same one.
+    private var finishing: Set<String> = []
+
+    /// Deal with a match that is over. It goes into Game History. If it is the online game the
+    /// player was in, they are also told how it ended: on the final board if the game is on
+    /// screen or has just been asked for (`show`), and with a message otherwise.
+    private func finish(_ match: GKTurnBasedMatch, show: Bool = false) async {
+        // If we have made a last move that came too late, the game has gone into Game History
+        // with that as its end, which is wrong. (This is also necessary if `finish` is already
+        // busy with this match: the move may have been made meanwhile.)
+        let corrects = pendingTurn?.matchID == match.matchID && pendingTurn?.terminal != nil
+        if corrects { engine?.historyStore?.retract(match.matchID) }
+
+        guard let engine, finishing.insert(match.matchID).inserted else { return }
+        defer { finishing.remove(match.matchID) }
+
+        guard show || corrects || isActiveMatch(match) else {
+            guard !isDone(match) else { return }
+            try? await loadData(of: match)
+            archive(match)
+            await end(match)
+            return
         }
-        print("[GameCenter] match ended (status=\(match.status.rawValue), opponentQuit=\(opponentQuit))")
 
-        // Render the final board so the non-finishing player actually sees the
-        // deciding move, rather than being blind-navigated to mode selection.
-        var rendered = false
-        if let data = match.matchData, !data.isEmpty,
-           let state = try? JSONDecoder().decode(MultiplayerGameState.self, from: data),
-           isAllowedState(state, resolvedIDs: Set(match.participants.compactMap { $0.player?.gamePlayerID })) {
-            // Don't persist KVS here — the match is ending and KVS is cleared just below;
-            // writing then clearing would be a redundant contradictory pair of iCloud writes.
-            loadMatchState(state, from: match, persistKVS: false)
-            engine?.isGameOver = true
-            rendered = true
-        }
+        let match = await withLastMove(match)
+        let wasOnScreen = isOnScreen(match.matchID)
+        let result = result(of: match)
+        print("[GameCenter] \(match.matchID) is over: \(result.message)")
+        archive(match)
+        forget(match.matchID)
 
-        let message = resultMessage(for: match, opponentQuit: opponentQuit)
-
-        self.isWaitingForOpponent = false
-        self.pendingTurn = nil
-        self.currentMatch = nil
-        self.sharedActiveMatchID = nil
-
-        if rendered {
-            // Stay on the final board and show the result; user taps New to leave.
-            // gameMode stays .multiplayer here, but isActiveOrBootstrap's game-over
-            // exclusion prevents a stray event from hijacking the finished board.
-            self.engine?.gameResultMessage = message
-            self.engine?.showModeSelection = false
+        if show || wasOnScreen, result.wasPlayed, let state = state(of: match), let resolved = resolve(state, in: match) {
+            // Show the final board and the result; user taps New to leave.
+            var final = resolved.state
+            final.isGameOver = true  // also if it was given up
+            engine.loadMultiplayerState(final, localPlayerIndex: resolved.localIndex, matchID: match.matchID)
+            engine.gameResultMessage = result.message
         } else {
-            // No final state to show (e.g. forfeit before any move) — surface the
-            // result and return to mode selection in a clean, non-multiplayer state.
-            self.leaveMultiplayerToModeSelection(preserveMatch: false)
-            self.engine?.errorMessage = message
+            if wasOnScreen { leaveMultiplayerToModeSelection(preserveMatch: false) }
+            engine.showNotice(result.wasPlayed
+                ? "Your online game against \(opponentName(in: match)) is over. \(result.message) The final board is in Game History."
+                : result.message)
+        }
+
+        await end(match)
+    }
+
+    /// The news that a match has ended can arrive before its last move does. If this copy has
+    /// no last move, ask for the match again.
+    private func withLastMove(_ match: GKTurnBasedMatch) async -> GKTurnBasedMatch {
+        var match = match
+        if !hasData(match) { _ = try? await match.loadMatchData() }
+        for seconds in [1.0, 2, 3] {
+            if match.participants.contains(where: hasLeft) || state(of: match)?.isGameOver == true { break }
+            await pause(seconds: seconds)
+            if let newer = try? await fetchMatch(match.matchID) { match = newer }
+        }
+        return match
+    }
+
+    /// If a match is still open on Game Center although it is over, because the opponent has left
+    /// it, end it. Until then it would for ever be our turn there.
+    private func end(_ match: GKTurnBasedMatch) async {
+        guard match.status != .ended, isMyTurn(match) else { return }
+        applyOutcomes(result(of: match).outcome ?? .tied, to: match)
+        do {
+            try await match.endMatchInTurn(withMatch: match.matchData ?? Data())
+        } catch {
+            print("[GameCenter] could not end \(match.matchID): \(error.localizedDescription)")
         }
     }
 
+    /// How a match that is over came out, for the local player.
+    private struct MatchResult {
+        let message: String
+        /// Nil if it is not known.
+        let outcome: TerminalOutcome?
+        var forfeited = false
+        let wasPlayed: Bool
+    }
+
+    /// Whether each player has made a move. A game that is given up before that was only
+    /// cancelled, and does not go into Game History.
+    private func wasPlayed(_ match: GKTurnBasedMatch) -> Bool {
+        isPaired(match) && (state(of: match)?.moveHistory.count ?? 0) > 1
+    }
+
+    private func result(of match: GKTurnBasedMatch) -> MatchResult {
+        let state = state(of: match)
+        let wasPlayed = wasPlayed(match)
+        let local = match.participants.first(where: isLocal)
+        let opponent = others(in: match).first
+
+        if let local, hasLeft(local) {
+            let message = !wasPlayed ? "You cancelled this online game."
+                : local.matchOutcome == .quit ? "You forfeited." : "You ran out of time."
+            return MatchResult(message: message, outcome: .lost, forfeited: true, wasPlayed: wasPlayed)
+        }
+        if let opponent, hasLeft(opponent) {
+            let name = opponentName(in: match)
+            let message = !wasPlayed ? "\(name) cancelled the online game."
+                : opponent.matchOutcome == .quit ? "\(name) forfeited — you win!" : "\(name) ran out of time — you win!"
+            return MatchResult(message: message, outcome: .won, forfeited: true, wasPlayed: wasPlayed)
+        }
+
+        // Played to the end: go by the scores. If the last move never arrived, take Game
+        // Center's word for it.
+        var outcome: TerminalOutcome?
+        if let state, state.isGameOver, let resolved = resolve(state, in: match) {
+            let scores = resolved.state.playerScores
+            outcome = TerminalOutcome(mine: scores[resolved.localIndex], theirs: scores[1 - resolved.localIndex])
+        } else {
+            switch local?.matchOutcome {
+            case .won: outcome = .won
+            case .lost: outcome = .lost
+            case .tied: outcome = .tied
+            default: break
+            }
+        }
+        return MatchResult(message: outcome?.message ?? "The game is over.", outcome: outcome, wasPlayed: wasPlayed)
+    }
+
+    /// Put a match that is over into Game History, unless it is there or was deleted from it.
+    private func archive(_ match: GKTurnBasedMatch) {
+        let result = result(of: match)
+        guard result.wasPlayed else { return }
+        archive(match, outcome: state(of: match)?.isGameOver == true ? nil : result.outcome, forfeited: result.forfeited)
+    }
+
+    /// `outcome`: nil if the scores decide it.
+    private func archive(_ match: GKTurnBasedMatch, outcome: TerminalOutcome?, forfeited: Bool) {
+        guard let store = engine?.historyStore, !store.contains(match.matchID),
+              let state = state(of: match), let resolved = resolve(state, in: match) else { return }
+        store.record(GameRecord(online: resolved.state, matchID: match.matchID, localIndex: resolved.localIndex,
+                                date: lastTurnDate(match), outcome: outcome?.recorded, forfeited: forfeited))
+        print("[GameCenter] Archived \(match.matchID)")
+    }
+
     /// Exit a multiplayer game to mode selection in a coherent state. Crucially flips
-    /// gameMode off .multiplayer so the globally-registered turn-event listener can't
+    /// gameMode off .multiplayer so that nothing coming in from Game Center can
     /// re-hijack the UI back into the (cancelled/ended) game. Pass preserveMatch:true
     /// to keep currentMatch/KVS for a later resume (e.g. a deliberate Cancel).
     func leaveMultiplayerToModeSelection(preserveMatch: Bool) {
-        isWaitingForOpponent = false
         if !preserveMatch {
             currentMatch = nil
             sharedActiveMatchID = nil
         }
-        engine?.gameMode = .ai
-        engine?.isGameOver = false
-        engine?.gameResultMessage = nil
-        engine?.showModeSelection = true
-    }
-
-    /// Human-readable end-of-game result from the authoritative match outcomes.
-    private func resultMessage(for match: GKTurnBasedMatch, opponentQuit: Bool) -> String {
-        if opponentQuit {
-            let oppName = match.participants.first { $0.player?.gamePlayerID != localPlayerID }?.player?.displayName ?? "Opponent"
-            return "\(oppName) forfeited — you win!"
-        }
-        let localOutcome = match.participants.first { $0.player?.gamePlayerID == localPlayerID }?.matchOutcome
-        switch localOutcome {
-        case .won:  return "You won!"
-        case .lost: return "You lost."
-        case .tied: return "Tie game."
-        default:    return "Game over."
-        }
+        engine?.leaveOnlineGame()
     }
 }

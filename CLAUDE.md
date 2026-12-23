@@ -1,146 +1,186 @@
 # QuackleScrabble
 
-Multiplatform (iOS + macOS) Scrabble game powered by the Quackle C++ engine.
+Scrabble for iPhone and Mac: SwiftUI on top of the Quackle C++ engine. You play the AI, or one other person through Game Center.
+
+These notes hold what the code cannot say by itself: decisions, the causes of old bugs, and rules that are easy to break. Before changing a part of the app, read its section.
 
 ## Build
 
-```bash
-# iOS Simulator
-xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
+The Xcode project is not in git. It is generated from `project.yml`, which is also where settings and entitlements belong. Generate it after cloning, and whenever a file is added or removed.
 
-# macOS (needs -allowProvisioningUpdates for Game Center entitlement)
+```bash
+xcodegen generate
+
+# iPhone simulator
+xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destination 'platform=iOS Simulator,name=iPhone 17' build
+
+# Mac (-allowProvisioningUpdates because of the Game Center entitlement)
 xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destination 'platform=macOS' -allowProvisioningUpdates build
 ```
 
-## Project structure
+- iOS 17, macOS 14; iPhone only, upright only. Swift 5.9 language mode, C++17.
+- Bundle ID `com.bef.quacklescrabble`. The product and the module are called `Scrabble`, so tests use `@testable import Scrabble`.
+- Do not raise `CFBundleVersion` (now 3) without a reason: at the first launch of a build with another number, the app throws away the saved AI game (`lastAppBuild` in UserDefaults).
+- Leave `CFBundleShortVersionString` at 1.0, too. App Store Connect has a setting for which versions of a game can be matched with each other, and it is not known whether Game Center would keep a 1.1 apart from a 1.0.
+- Errors that an editor shows, such as "No such module 'XCTest'", are often false. `xcodebuild` decides.
 
-- `QuackleScrabble/App/` — ContentView, GameView, HandoffView, WaitingForOpponentView, sheet views (BlankPicker, History, TopMoves, SkillSlider)
-- `QuackleScrabble/Bridge/` — QuackleEngine.swift (main Observable engine), QuackleBridge (Obj-C++ bridge to C++ Quackle)
-- `QuackleScrabble/Views/Board/` — BoardView, SquareView
-- `QuackleScrabble/Views/Rack/` — RackView
-- `QuackleScrabble/Model/` — GameState (TilePlacement, MoveHistoryEntry, AIAnimTile, SavedGameState)
-- `QuackleScrabble/Views/Game/` — OpponentRackView, AIAnimationOverlay, ScoreboardView, MoveInputView, ModeSelectionView
-- `QuackleScrabble/Multiplayer/` — GameCenterManager, MultiplayerGameState
-- `QuackleScrabble/QuackleScrabble.entitlements` — Game Center capability
-- `QuackleScrabbleTests/` — Unit tests (ModelTests, 32: Codable/migration roundtrips, tile points, UUID identity, AI skill calibration incl. non-anchor interpolation, multiplayer structural validation, GameHistoryStore tombstone/dedup/migration/deleteAll/prune via an injected in-memory `KeyValueStore` fake, loadSavedGame tile-conservation rejection). NO bridge/integration/UI test target — the C++ restore/finalize/bingo paths are gated by `xcodebuild build` + manual play (a consensus call: a host-app harness isn't worth it for a 2-person app unless those bugs recur)
+### Installing
 
-## Key conventions
+- The app is signed for development. **The certificate runs out on 2027-03-24 and the profiles on 2027-03-30.** After that, installed copies should be expected not to open any more. Build and install again before then, on the devices of both players.
+- Both players should get a new version on the same day. The version from December 2026 can also play with the one from May 2026 (tried in a simulation of Game Center), but the old one still has its faults: if both start a game at the same moment, they may go on waiting for each other in two games; it can overwrite a newer move with an old one; and it gives a player only a week for a move.
+- Mac: build with `-configuration Release`, quit Scrabble, `rm -rf /Applications/Scrabble.app`, and then `cp -R` the new one there. Copying over the old bundle is not enough, because macOS may go on running the old binary. `sudo` is not needed as long as the bundle belongs to the user.
+- Never keep another copy in /Applications, not even a hidden one: macOS may open that one instead. Nineteen of them had piled up by December 2026.
 
-- Tile placement uses immediate DragGesture (not tap-to-place or system onDrag/onDrop)
-- The "game" named coordinate space is defined on GameView's VStack and used by all drag gestures
-- Board geometry (grid origin, square size, zoom state) is reported to the engine for drop-target calculation
-- Drag-and-drop is zoom-aware: endDrag() inverse-transforms coordinates through scaleEffect + offset
-- Rack tiles can be reordered by dragging within the rack (animated live preview)
-- Game state persists across launches via UserDefaults (auto-saves after each move)
-- LetterString is FixedLengthString (max 40 chars); use LongLetterString (std::string) for bag-sized data
-- Bag() default constructor calls prepareFullBag(); always call clear() before toss() when restoring
-- Bundle ID: `com.bef.quacklescrabble`
-- Lexicon: CSW19
-- GameMode enum: .ai (vs computer), .multiplayer (via Game Center)
-- Multiplayer uses GKTurnBasedMatch AUTO-MATCH (`find(for:)`, min/max 2, NO `recipients`) gated by a hard-coded two-account allowlist (`FamilyMultiplayer`). Direct-invite (`recipients`) is a confirmed DEAD END: it needs the accounts to be GC friends OR recently-played, and BOTH `loadFriends()` and `loadPlayers(forIdentifiers:)` return empty/nil even with confirmed friendship (Apple's frozen friends API). So auto-match is the only viable path; the pool only ever holds the two configured accounts, and `isAllowedMatch` rejects anything else as defense-in-depth.
-- EITHER-CAN-START matchmaking convergence (fixes the original "three separate games" bug; lets either player initiate). `FamilyMultiplayer.ownerID = allowedIDs.min()` and `localIsOwner` are computed purely from the local gamePlayerID (zero coordination). EITHER player can initiate a game; the "owner" is only a deterministic tiebreak KEEPER. In `findOrCreateMatch`, after KVS + `bestPlayableMatch` find no shared game: the OWNER reuses its single canonical open seat via `ownerCanonicalSeat()` (smallest-matchID own unpaired/no-data seat, removing extras — so repeated taps + the owner's own multiple devices converge), else `find(for:)`; the NON-OWNER calls `removeOwnUnpairedMatches()` then `find(for:)`. `handleMatchFound` initializes a fresh game whenever `isMyTurn` (whoever created the seat goes first; a joiner waits). CONVERGENCE IS NON-DESTRUCTIVE: the common cases (one starts → other joins later; or one taps slightly first) are handled by `find(for:)` JOINING the opponent's open seat. There is deliberately NO after-the-fact "yield"/seat-deletion: a non-owner can't even see the owner's unpaired seat (not a participant), and deleting a live seat would wipe an in-progress opening move (a real bug an adversarial review caught — match data only lands when the human commits the first move, so an unpaired-no-data seat is the NORMAL solo-start state, not a race signal). A true sub-second simultaneous double-create that also slips past GameKit's own dedup is rare and self-heals on the next tap (find joins the other's seat, or the owner reuses its canonical seat).
-- iCloud KVS (`activeMatchID`) is SAME-USER cross-device sync only (per-Apple-ID; it never bridges the two players — that was a wrong mental model). CRITICAL: only ever persist a PAIRED/has-data match to KVS (`isPairedOrHasData` gate in `handleMatchFound`/`loadActiveMatch`/`findOrCreateMatch`); persisting a fresh UNPAIRED seat was the root bug — each device resumed its own opponent-less seat forever and never re-ran matchmaking. `loadMatchState` writes KVS on EVERY live load path (so all of a user's devices converge on the one match the moment the opponent joins), except the game-over render (`persistKVS: false`, since KVS is cleared right after).
-- Configured multiplayer Game Center IDs: `A:_efcfe63bc31fd01cf29ea407c71d780a` (`fitelson`) and `A:_ead7114711f507e29d1cf28ac791cfa7` (`Szwarch Of River Twilight`)
-- Opponent resolved from match participants by comparing gamePlayerID with localPlayerID
-- Only the two configured `gamePlayerID`s may enter multiplayer (`canUseMultiplayer`); unauthorized local accounts disable Play Online, and matches/events/polls/submissions with unexpected participants are ignored or rejected (`isAllowedMatch`/`isAllowedState`)
-- No friends API: matchmaking is auto-match, so NSGKFriendListUsageDescription was removed from Info.plist
-- bestPlayableMatch() (SELECTION) stays non-destructive: it SKIPS non-playable/finished/unpaired-empty matches but never removes them. Comparator isBetterPlayableMatch(_:than:) prefers data > paired > smallest matchID. `match.remove()` IS now used, but only in tightly-scoped, safe spots that can't cancel a live pairing: (a) GUEST `removeOwnUnpairedMatches()` drops the guest's OWN empty seats before joining (the host never auto-matches into the guest's seat); (b) HOST `hostCanonicalSeat()` removes its OWN extra empty seats, keeping the smallest; (c) one-time `resetStaleMatchesOnce()` clears abandoned/ended/quit matches (keeps paired/has-data games). Removing an UNPAIRED seat is safe because it holds no opponent — a peer mid-join just retries onto the survivor
-- findOrCreateMatch() and loadActiveMatch() both use bestPlayableMatch() for consistent match selection
-- Match status .matching (invite pending) treated as playable alongside .open
-- "…" menu shows "Resume Online Game" (active match) or "Play Online" (no match) when in AI mode; saves AI game before matchmaking
-- Only the currentParticipant initializes a new match; the other player waits for first move
-- Opponent display names resolved from match participants when loading state (var properties on MultiplayerGameState, not full-struct copies)
-- GameCenterManager conforms to GKLocalPlayerListener for turn event callbacks
-- receivedTurnEventFor uses do/catch for JSON decode (not try?) — logs decode failures
-- Both WaitingForOpponentView and GameView poll Game Center every 3s via `.task`-based async loops
-- GameView polls whenever in multiplayer mode (not just opponent's turn) — ensures forfeits detected even on your turn
-- Poll skips redundant reloads via lastLoadedData byte comparison
-- Poll navigates to mode selection if match disappears from loadMatches() (prevents stuck state)
-- Poll checks match status and participant .quit outcomes to detect forfeit/end
-- onMultiplayerMoveCommitted callback: sole setup in ensureMultiplayerCallback(), called from handleMatchFound (handles ties correctly)
-- ensureMultiplayerCallback() always overwrites the callback every time a multiplayer game is entered — survives game-mode switches
-- startNewGame() must NOT clear onMultiplayerMoveCommitted
-- isLocalPlayerTurn is a stored property updated in refreshState(), not computed (bridge calls aren't tracked by @Observable)
-- Multiplayer move history managed via MultiplayerGameState serialization, not bridge (bridge only has moves since last restore)
-- appendLatestMoveToHistory() reads bridge history post-commit and appends to accumulated moveHistory
-- Opponent moves animate (3-phase flip+fly) in multiplayer via board diff in loadMultiplayerState
-- Hypothetical moves: players can place tiles and see scores while waiting for opponent's turn
-  - Drag allowed when !isLocalPlayerTurn in multiplayer; validation ignores rack check (InvalidTiles 0x0001)
-  - Shows "Score: N" label (orange) instead of Submit button; Clear button available
-  - Bridge method scoreMoveStringIgnoringRack: scores valid board placements regardless of rack ownership
-- Submit button shows score preview: "Submit (N)" for valid tentative moves
-- Bridge has separate methods for AI games (startNewGame/restoreGame) and two-human games (startNewTwoHumanGame/restoreTwoHumanGame)
-- Game state persistence (UserDefaults) only applies to AI mode; multiplayer state lives in GameKit match data
-- ModeSelectionView shown on first launch (no saved game) or when user taps New; shows engine.errorMessage below Play Online button
-- GameView shows engine.errorMessage as an alert (covers multiplayer errors: failed turn, forfeit, match end)
-- "…" Menu next to New button: AI Skill Level (always), Switch to AI Game (in multiplayer), Resume Online Game / Play Online (in AI)
-- Game switching preserves both games: AI saves to UserDefaults, multiplayer lives in Game Center match data
-- switchToAIGame() loads saved AI game or starts new; preserves onMultiplayerMoveCommitted callback
-- "Resume Online Game" / "Play Online" both route through findOrCreateMatch() (the standalone resumeCurrentMatch() was removed)
-- Turn event callbacks (receivedTurnEventFor, matchEnded) only switch to multiplayer when already in multiplayer mode; otherwise silently update match reference
-- loadActiveMatch() called after Game Center authentication; uses bestPlayableMatch() for consistent dedup
-- Same online game can be open on multiple devices (iPhone + Mac) via iCloud KVS match ID sharing
-- Active match ID stored in NSUbiquitousKeyValueStore (key: "activeMatchID"), syncs across devices within seconds
-- loadActiveMatch and findOrCreateMatch check iCloud KVS first, then fall back to bestPlayableMatch()
-- bestPlayableMatch() skips unpaired empty matches during SELECTION (it never adopts an opponent-less seat as the shared game); the host/guest create-or-join logic (above) is what actually consolidates seats
-- handleMatchFound writes match ID to KVS; handleMatchEnded/forfeit clears it
-- iCloud KVS entitlement: com.apple.developer.ubiquity-kvstore-identifier in entitlements (declared in project.yml, regenerated by xcodegen)
-- Poll reloads state whenever match data changes (not just on turn change) — handles same-player cross-device moves
-- submitTurn retries up to 3 times with exponential backoff; re-fetches fresh match on retries
-- Pending turn stored as PendingTurn{matchID, data} struct (Codable, UserDefaults key "pendingTurn"), not bare Data — survives app restart; cleared on match end/forfeit to prevent cross-match corruption
-- submitTurn and retryPendingTurn both bail+clear pendingTurn if the fresh match's currentParticipant is no longer the local player (turn already advanced) — prevents double-submit/stale-data overwrite
-- forfeitMatch refreshes match from GC before quitting (avoids stale participant state); only clears local state on success
-- handleMatchEnded navigates straight to mode selection (clears currentMatch, pendingTurn, isWaitingForOpponent); endMatch success also clears currentMatch/pendingTurn/KVS
-- WaitingForOpponentView Cancel button clears isWaitingForOpponent (prevents stuck-in-waiting after switching to AI)
-- Score ties handled with .tied outcome for both players (not asymmetric won/lost)
-- handleMatchFound uses do/catch for JSON decode (not try?) — shows error instead of silently starting new game on corrupted data
-- QuackleBridge critical methods (startNewGame, haveComputerPlay, kibitzMoves, commitMove, restore*, moveHistory) are wrapped in C++ try/catch to prevent exceptions from crossing the ObjC boundary
-- QuackleEngine uses a serial `bridgeQueue` (DispatchQueue) for background bridge work (init, AI play) via `withCheckedContinuation`, avoiding `Task.detached`
-- AI/opponent move animations tracked via `animationTask` property; previous animation cancelled before starting new one
-- initStage3LoadGaddag returns BOOL (NO if GADDAG file not found; move generation still works, just slower)
-- Board restoration validates rowBlanks array bounds before access (guards against mismatched array sizes)
-- RNG in haveComputerPlay seeded via `std::random_device` (not `std::time`)
-- AI has TWO INDEPENDENT sliders (decoupled): `skillLevel` (0–1) drives move quality (meanLoss/stdDev, applied at new-game time) and `bingoKnowledge` (0–1, stored, default 0.10) drives bingo vocabulary (applied per turn). `bingoKnowledge` is NO LONGER derived from skillLevel (was `pow(skillLevel, …)`); it's a stored, separately-persisted property (SavedGameState, versioned decodeIfPresent ?? 0.10). Both shown as two sliders in SkillSliderView and as the "…" menu label "AI Skill: X · Bingo N%"
-- Bingo vocabulary is a deterministic, PER-WORD-LENGTH DRAW-PROBABILITY model (not a hash, dice roll, or normal-CDF). A bingo lays 7 tiles but, played through board tiles, forms a 7–15-letter word; `bingoFullWord(move, board)` resolves the FULL word (laid + played-thru letters, blankness cleared). `drawLogCount(word) = Σ ln C(bagCount[L], timesUsed[L])` over ALL its letters, and the bingo is KEPT iff `drawLogCount >= bingoLnQuantile(wordLength, 1 - bingoKnowledge)` — the (1 - knowledge) quantile of CSW19 words OF THE SAME LENGTH. So the slider tracks TRUE frequency at every length: 10% ≈ the 10% most-probable words of that length (an obscure 8-letter through-play is judged against 8-letter words, NOT credited just because its 7 drawn tiles are common). `kBingoQuantile[16][21]` holds the empirical 5%-spaced percentile curve per length (rows 0–6 dup row 7, unused), built by walking `data/lexica/csw19.dawg` over all CSW19 words length 7–15 (34,342 sevens … 5,925 fifteens; regenerate via `tools/bingo_calib.py`, which parses the V1 DAWG directly). Sanity: REGIONS(7)→98th pct (known at 5%); NOTARIES(8)→100th; TZADDIQS(8)→~9th (needs a high slider). 7-letter open plays are scored identically to before (no through-tiles → full word = the 7 laid tiles, row 7). Non-bingo moves always stay; falls back to all moves if the filter empties the pool. Top-100 candidate pool still applies
-- Candidate-move pool size is 100 (not 50): bingo-rich racks fill the top 50 entirely with bingos, starving the non-bingo options
-- AI skill→Quackle mapping is piecewise-linear via skillCurve(low:medium:high:) so the slider midpoint is a true intermediate anchor: skillMeanLoss 20/10/2 and skillStdDev 8/6/2 at skill 0/0.5/1 (NormalPlayer δ/σ)
-- canCommitCurrentTurn guard blocks commitTentativeMove/pass/exchangeTiles when it's not your turn or the game is over (sets errorMessage "It is not your turn"); Exchange confirm button also disabled off-turn/game-over
-- Multiplayer state restore passes turnNumber, scorelessTurns, gameOver down to the bridge (restoreTwoHumanGame), which sets them on the C++ GamePosition via new setters (setTurnNumber/setScorelessTurnsInARow/setGameOver in libquackle/game.h — setTurnNumber moved protected→public)
-- MultiplayerGameState has a custom Codable: turnNumber back-inferred for legacy saves lacking it (player-2-to-move → maxHistoryTurn, player-1-to-move → maxHistoryTurn+1). MIGRATION-TOLERANT like SavedGameState: EVERY field decodes via `decodeIfPresent ?? default` (incl. `isGameOver ?? false`, `consecutiveScorelessTurns ?? 0`) — a future field added with a plain `decode` would throw on older live match data and strand an in-progress online game ("Failed to load game state")
-- MULTIPLAYER RESTORE INTEGRITY (mirrors the AI-save tile-conservation guard): `loadMultiplayerState` runs `QuackleEngine.isStructurallyValidMultiplayerState` as a PREFLIGHT (15×15 board, two scores+racks, currentPlayerIndex ∈ {0,1}, bag+board(real letters)+racks == 100) BEFORE the destructive `restoreTwoHumanGame` — rejecting bad incoming data while the visible game is still intact is the half that actually protects current state (a post-restore check can't, since `restoreTwoHumanGame` already `delete`d `_game`). PLUS a post-restore `guard bridge.numberOfPlayers() == 2` that surfaces "Failed to load game state" instead of entering multiplayer mode over a nil game. Both LOW-sev defense-in-depth (match data is the app's own trusted round-tripped output) caught by the reverse review
-- loadMultiplayerState/startMultiplayerGame thread matchID through to engine.multiplayerMatchID; opponent-move animation diff only runs when incoming state is the same visible match (isSameVisibleMatch) — prevents false animations on match/device switch
-- BoardView hides the destination square of an in-flight animating tile (isAnimatingTarget) so the tile isn't drawn twice (static + flying)
-- Move-history descriptions in the bridge's `moveHistory` method: an exchange shows "Exchanged N tiles" (never the tiles — hidden info), a PASS shows "Pass" (NOT `move.toString()`'s "-"), everything else is `move.toString()`. (The kibitz/top-moves path special-cases these too.)
-- appendLatestMoveToHistory() accumulates move history for BOTH modes (called on each commit/pass/exchange and after each AI move); attributes/dedups by player INDEX (turn, playerIndex), not name; reads running totals from live bridge.score(forPlayerIndex:). There is NO full-replace refresh (the bridge only holds moves since the last restore — a full-replace would drop pre-restore history); showMoveHistory just presents the accumulated list. The History button no longer reads the bridge (closes a data race during AI compute)
-- MoveHistoryEntry and SavedGameState/MultiplayerGameState carry a playerIndex/version field; AI restore persists turnNumber so post-restore history doesn't collide with saved entries on the (turn, playerIndex) dedup key
-- loadMatchState tracks matched players with flags to prevent double-assignment when player2GameCenterID is empty
-- forfeitMatch uses do/catch with error reporting (not silent try?)
-- Sheets use single `.sheet(item:)` with `ActiveSheet` enum (blankPicker, topMoves, history, skillSlider) — never multiple `.sheet(isPresented:)` on the same view
-- Saved AI game cleared on app version change (CFBundleVersion compared via UserDefaults "lastAppBuild")
-- QuackleBridge marked `@unchecked Sendable`; the serialization is now actually honored — destructive `_game` mutations (startNewGame/restoreGame/restoreTwoHumanGame/startNewTwoHumanGame) run through `withBridgeSync` (`bridgeQueue.sync`) so they can't `delete _game` while a `haveComputerPlay` is mid-flight on that queue (use-after-free). AI compute is gated by `bridgeQueueBusy` (true only while `haveComputerPlay` is actually on the queue; what saveGameState checks) plus an `aiGeneration` token + cancellable `aiTriggerTask` that discard a stale AI result against a new game. (`refreshState` reads — and `finalizeIfPlayedOut` mutates — `_game` un-gated on the MainActor; safe by call-site discipline, NOT a `!bridgeQueueBusy` guard, because that flag can be stale-true during a load after withBridgeSync already drained the queue — a guard there would wrongly skip the post-restore refresh. See the invariant comment atop refreshState.) `haveComputerPlay` returns nil unless the current player is a computer (never commits for the human)
-- `_UIReparentingView` console warning is a known SwiftUI framework bug with Menu on iOS — not fixable from app code, safe to ignore
-- BlankPickerView sets engine state directly (no dismiss()+asyncAfter delay)
-- buildMoveString uses guard-let for UnicodeScalar (no force unwrap)
-- Module name is "Scrabble" (matches PRODUCT_NAME), use `@testable import Scrabble` in tests
-- DataManager/ComputerPlayer ownership documented in QuackleBridge.mm comments
-- Bridge return contract: collections return empty arrays, single objects return nullable nil (documented in QuackleBridge.h)
-- Submit button uses explicit Text label with `.fixedSize()` to prevent macOS button text truncation (score was clipped without it)
-- When copying .app to /Applications on macOS, `rm -rf` the old bundle first — macOS caches the old binary and may launch the stale version if you just `cp` over it (the bundle is root-owned, so use `sudo -A`)
-- PLAY-OUT SAFETY NET (`bridge.finalizeIfPlayedOut`, called at the top of `refreshState`): a player whose turn it is but whose rack is EMPTY with an EMPTY bag has played out → the game is over. Quackle's `incrementTurn` normally detects this at commit time, but a played-through FINAL-tile move was observed to slip past it — the human played their last tile, the game was NOT marked over, the AI got a spurious extra pass, and the board got STUCK on the played-out player's turn (You 327/AI 325, your turn, empty rack, bag 0, gameOver=false). The net detects `!gameOver && bag().empty() && currentPlayer().rack().empty()` and finalizes via Quackle's own `adjustScoresToFinishGame()` (stages an `UnusedTilesBonus` = +2× the opponent's remaining tiles for the out-player) + `setGameOver(true)`. Idempotent; heals an already-stuck save on relaunch (that game correctly resolved to You 335/AI 325 = 327 + 2×V(4)). It runs before refreshState reads game-over/scores, so a play-out now ends the game immediately with no extra AI turn
-- END-OF-GAME SCORES: read endgame-adjusted scores at game over via `bridge.finalScore(forPlayerIndex:)` (wraps Quackle's `endgameAdjustedScores()`), NOT raw `score(forPlayerIndex:)` — the deadwood/unplayed-tiles bonus is only folded in by `endgameAdjustedScores`. Used by refreshState, exportMultiplayerState, saveGameState, and the won/lost/tie decision whenever isGameOver. The adjustment is only reconstructable while the bonus move is staged (right after the final commit), so capture/persist the adjusted score at save/export time. finalScoreForPlayerIndex guards the restored case (staged move is a Nonmove with score -9999): only trust the adjustment when the staged move is a real `UnusedTilesBonus`, else return the (already-persisted) raw score
-- Multiplayer-exit hardening: `leaveMultiplayerToModeSelection(preserveMatch:)` flips `gameMode` off `.multiplayer` on every exit to mode selection (WaitingForOpponent Cancel, forfeit success, handleMatchEnded no-render) so the globally-registered turn-event listener can't re-hijack the UI back into a cancelled/finished game. `receivedTurnEvent` assigns `currentMatch = match` only AFTER the mode-gate (assigning it IS the hijack surface); `isActiveOrBootstrap` excludes the game-over state from its bootstrap branch
-- Terminal end-match (`runTerminalEnd`/`retryPendingTurn`) only treats the submission as success when `match.status == .ended`; if the turn advanced but the match is still open it KEEPS pendingTurn for retry (never silently strands the opponent). submit/terminal retries only adopt the refreshed match as `currentMatch` if it's still the active match. retryPendingTurn does NOT drop the pending move on a transient `!canUseMultiplayer`
-- PendingTurn carries an optional terminal outcome; `isSubmitting` guards against a concurrent retry launching a duplicate submission
-- commitPass/commitExchange return BOOL; pass()/exchangeTiles() skip the post-commit submit/AI-trigger block on refusal (e.g. exchange below a full rack — the bridge enforces bag ≥ 7). validate/score bridge methods are wrapped in C++ try/catch like the commit paths
-- placeTile bounds-checks row/col and placeBlankAs guards pendingBlankRow/Col ≥ 0 (a poll reload can reset pendingBlank mid-blank-picker → would otherwise crash on board[-1][-1]); endDrag rejects negative pre-truncation drop coords (off-top/left no longer maps to A1)
-- AIAnimationOverlay is zoom/pan-aware: it forward-transforms board-target positions through the same scaleEffect(anchor:)+offset as BoardView (inverse of endDrag's drop math) and scales tile size by boardZoomScale
-- SavedGameState has a versioned custom Codable (decodeIfPresent + defaults) so adding a field never silently discards an in-progress AI game; it persists scorelessTurns + turnNumber, and AI restore (restoreGameWithHumanName:) sets scorelessTurns/turnNumber/gameOver on the C++ position (symmetric with restoreTwoHumanGame)
-- bingoKnowledge slider is 0…1 (step 0.05); triggerAIIfNeeded clamps it to [0,1] before passing to the bridge. The bridge's knownBingo also clamps and short-circuits ≤0 (no bingos) / ≥1 (all bingos)
-- Launch screen uses the `UILaunchScreen` Info.plist dict (the orphaned LaunchScreen.storyboard was removed); `*.profraw` coverage artifacts are gitignored
-- Test target runs on iOS AND macOS (`supportedDestinations: [iOS, macOS]`)
-- GAME HISTORY (finished-game archive): `GameRecord` (Codable summary + compact final-board string) and `GameHistoryStore` (@Observable, @MainActor) live in `Model/GameState.swift`; `GameHistoryView`/`GameHistoryRow`/`GameHistoryDetailView` in `ContentView.swift` (no new files → no xcodegen needed). The store uses ONE iCloud-KVS KEY PER GAME (`ghRec_<id>` → JSON(GameRecord)), NOT a single shared array — a shared-array read-modify-write is a last-writer-wins blob that lets two of the user's devices clobber each other's records (a distributed lost update, the one real bug a Codex consensus review caught). Per-record keys are naturally convergent (each device writes only its own game's key); deletes use a `ghDel_<id>` tombstone so a delete can't be undone by another device re-syncing the record; the old single-`gameHistory`-array key is migrated to per-record keys on launch. The dedup is TOMBSTONE-AWARE (`contains(_:)` returns true for a tombstoned id; `record(_:)` REFUSES to write a tombstoned id and never clears the tombstone — cleared only by an explicit undelete; legacy migration skips tombstoned ids): otherwise `recordGameOverIfNeeded()` re-seeing a deleted-but-still-finished online match (Game Center keeps serving finished matches) would `contains==false` → re-`record()` → resurrect the deleted game (a low-sev bug the REVERSE review caught — Codex's own review → consensus). Per-Apple-ID, so it syncs across the user's OWN devices; display capped at 200 (`games`), storage hard-capped at 400 keys (oldest space-pruned in `reload`). `deleteAll()` iterates the STORED `ghRec_` keys, NOT `games` — iterating the display-capped `games` would orphan records 201–400 and they'd repopulate on reload (a real low-sev bug a consensus test-review surfaced; covered by `testDeleteAllRemovesBeyondDisplayCap`). The store takes an injectable `KeyValueStore` (protocol wrapping NSUbiquitousKeyValueStore; in-memory fake in tests) so its tombstone/dedup/migration/prune logic is unit-tested. The engine archives a game ONCE when it ends: `recordGameOverIfNeeded()` runs at the end of `refreshState()` — online dedups by stable matchID (`store.contains`), so the opponent ENDING the game still archives it on this device and reloads/other-devices don't duplicate; AI uses the `hasRecordedGameOver` flag (reset false on new game; set `= state.isGameOver` in `loadSavedGame` so reloading a finished AI game doesn't re-archive). Board is compact-encoded (`.`=empty, upper=tile, lower=blank). Reached via the "…" menu → "Game History" (`ActiveSheet.pastGames`). Scores use the endgame-adjusted `players` values already in the engine
-- PLAYED-THRU MARK (`.`, byte value 2 = `QUACKLE_PLAYED_THRU_MARK`) MUST NEVER reach the model board, the display, or a saved game. It only legitimately exists inside move STRINGS (the tiles you play "through"), never as a committed board tile. Hardened at four layers: (1) the bridge boundary — `letterAtRow:`/`isVacantAtRow:` treat any non-letter cell (`!QUACKLE_ALPHABET_PARAMETERS->isSomeLetter(letter)`) as empty/vacant, a no-op on healthy boards since every real tile is `isSomeLetter`; (2) `restoreGame`/`restoreTwoHumanGame` board-placement loops SKIP any cell whose encoding isn't a single real letter (`encoded.length() != 1 || !isSomeLetter(encoded[0])`) — never re-injecting a saved `.`; (3) `saveGameState`/`exportMultiplayerState` skip `.`/empty cells when building `savedBoard`; (4) `loadSavedGame` discards a save that fails the tile-conservation check (below). The `.` round-trip (save→restore→re-save) was the AI-board corruption bug — it surfaced as a "." tile on the board and vanishing tiles after an AI→online→AI switch
-- RESTORE LOCATION RE-SYNC (root cause of "tiles disappear after a restore, on the next move"): a `GamePosition`'s history location is `(currentPlayer().id(), turnNumber())` (game.h `GamePosition::location()`). `addPosition()` records the History's `currentLocation` BEFORE the restore applies the saved `currentPlayer`/`turnNumber`, so those setters move the position's location while `currentLocation` stays stale. The next `commitMove()` → `addClonePosition()` → `eraseAfter(currentLocation)` then erases THIS position (its location now sorts after the stale one), leaving the list empty → `commitMove` builds a FRESH `GamePosition` (bag=86, turn=1, empty board) and the whole restored board vanishes on the first move. FIX: both `restoreGame`/`restoreTwoHumanGame` call `_game->setCurrentPosition(_game->currentPosition().location())` after all scalar+board setup to re-sync `currentLocation`. This is the actual bug behind the AI→online→AI tile loss; the played-thru-`.` symptoms were downstream of the board being wiped under a played-through move. Verified live via a temporary tile-count DIAG (commit went `before=7 after=2 bag=86 turn=1` before the fix → `before=5 after=6 bag=80 turn=2` after)
-- Both restores (`restoreGame`/`restoreTwoHumanGame`) set the SCALAR position fields (bag, racks, currentPlayer, turnNumber, scorelessTurns, gameOver) FIRST, immediately after `addPosition()`, and do the fault-prone board placement + `ensureBoardIsPreparedForAnalysis()` (walks the GADDAG, may be absent) LAST. Both FAIL CLOSED — `catch { delete _game; _game = nullptr; }` — so a throw mid-restore never leaves a half-built game with `addPosition()`'s fresh values (bag=86, turn=1) alongside applied scores. The old ordering (board prep before `setBag`/`setTurnNumber`, exception swallowed) was what produced the corrupt bag=86/turn=1-with-scores saves
-- `loadSavedGame` validates the decoded save before trusting it: (a) TILE CONSERVATION — a valid English (CSW19) position always has exactly 100 tiles across `bag + board + racks` (counting only real-letter board cells); if the decoded save doesn't sum to 100 it's discarded (`removeObject(forKey:"savedGameState")` + return false → caller starts a fresh game); (b) after the restore, `bridge.numberOfPlayers() > 0` (catches the fail-closed case). A corrupt save thus auto-heals to a new game instead of presenting a broken board — no manual clearing needed
-- macOS `/Applications` deploy when the `sudo -A` askpass dialog fails: `/Applications` is group-writable by `admin`, so RENAME the stale root-owned bundle aside (`mv /Applications/Scrabble.app /Applications/.Scrabble.old.<ts>.app` — a rename needs only parent-dir write, not write on the root-owned contents) then `cp -R` the fresh build in. Leaves hidden `.Scrabble.old.*.app` leftovers to clean later with `sudo rm -rf /Applications/.Scrabble.old.*.app`
+### Tests
+
+```bash
+xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destination 'platform=iOS Simulator,name=iPhone 17' test
+```
+
+- `ModelTests` (40): saved formats, Game History, the geometry of the board, the AI settings.
+- `EngineTests` (26): real games through `QuackleEngine` and the bridge, with restarts, the end of the game, and online games from the deal to the end.
+- Run them in the simulator, not on the Mac: the tests run inside the app, and there that would be the real app with the player's own data.
+- There is one bridge per process, but each engine only waits for its own AI. `launch()` and `tearDown()` in `EngineTests` therefore let the AI finish before the next engine starts. Without that, the tests crashed now and then on a busy computer.
+- Nothing in the project tests the views or Game Center. The online code needs a try with both accounts after a change.
+
+## Structure
+
+- `QuackleScrabble/App/`: `QuackleScrabbleApp` (start-up, the Mac window); `ContentView.swift` with `ContentView` (chooses the screen, shows messages), `GameView`, `TurnActionsView`, `WaitingForOpponentView` and the sheets
+- `QuackleScrabble/Bridge/`: `QuackleBridge` (Obj-C++, the only code that touches Quackle's classes) and `QuackleEngine` (the game as the views see it)
+- `QuackleScrabble/Model/GameState.swift`: saved formats, `GameRecord`, `GameHistoryStore`
+- `QuackleScrabble/Multiplayer/`: `GameCenterManager` and `MultiplayerGameState` (the data of an online game)
+- `QuackleScrabble/Views/`: board (with `BoardLayout`), rack, start screen (`ModeSelectionView`), buttons, scoreboard, the opponent's rack and flying tiles
+- `libquackle/`: Quackle, with a few changes (see below)
+- `data/`: the dictionary, the alphabet and the strategy tables
+- `tools/bingo_calib.py`: computes `kBingoQuantile` from the dictionary
+
+## Engine and bridge
+
+- `QuackleBridge.shared()` holds one C++ game, and the app has one `QuackleEngine`.
+- **Threads.** The AI's move and the loading of the dictionary run on the serial `bridgeQueue`; everything else uses the bridge on the main thread. Therefore:
+  - Whatever replaces the game first calls `cancelAIWork()` (part of `prepareForGame`) and then does its work in `withBridgeSync`. Otherwise the game is deleted while the AI is using it.
+  - `aiGeneration` goes up with every new or loaded game, so that an AI move for an earlier game is recognized and dropped.
+  - `bridgeQueueBusy` is true only while the AI is computing. `saveGameState` does nothing then, because the position is changing. Do not put the same check into `refreshState`: right after `withBridgeSync` the flag can still be true although the queue is free, and a loaded game would not be shown.
+  - Do not use `Task.detached` for the bridge.
+- **What the views show is stored.** `@Observable` does not notice changes inside C++, so a computed property that asks the bridge goes stale on screen. `refreshState` copies everything into stored properties.
+- **Exceptions.** A C++ exception must not reach Objective-C, so every bridge method that runs Quackle code which can throw catches them. Methods that return collections return empty ones after an error, methods that return an object return nil.
+- `readPosition` reads the whole position in one go. `recordPosition` also adds to the move list, saves the game and archives it. `refreshState` does all that and updates the screen. Never save from `engine.board`: it lags behind while the opponent's tiles are flying, and such a save used to be damaged.
+- **The move list** grows in `moveHistory` (`appendLatestMoveToHistory`), in both kinds of games. Never replace it with the bridge's: that one only has the moves since the last restore. An entry is identified by turn and player index, not by name.
+- A line in the move list never names exchanged tiles, because the list of an online game travels to the opponent (`describeMove`).
+- The messages "GADDAG file not found" and "Could not open … bogowin" are normal. Neither file is included. Without the GADDAG, moves are found a little more slowly.
+- `LetterString` holds at most 40 letters. Use `LongLetterString` for the bag. `Bag()` starts with all 100 tiles: call `clear()` before `toss()`.
+
+### Restoring a game
+
+`restoreGame…` (AI) and `restoreTwoHumanGame…` (online) follow the same rules:
+
+1. Bag, racks, turn and so on come first, and the board last. Placing the board can fail, and must not leave a game that mixes the saved scores with a new bag.
+2. If anything throws, the whole game is thrown away. The caller notices because `numberOfPlayers` is 0.
+3. Both `setCurrentPlayer` and `setPlayerOnTurn` are needed.
+4. At the end, `setCurrentPosition(currentPosition().location())`. A position's place in the history is (player, turn number). `addPosition()` notes the place before the saved values are set. Without this call, the next move erases the restored position and starts with an empty board, a full bag and turn 1. That was the cause of "tiles disappear after switching games".
+
+**The played-through mark** (`.`, value 2) stands in a move for a tile that is already on the board. It must never become a tile on the board, on screen or in a saved game. `letterAtRow:`, both restore methods and `readPosition` all keep it out.
+
+### The end of a game
+
+- When the game ends, Quackle adds the bonus for unplayed tiles as an extra move. That bonus is not in `score(forPlayerIndex:)`, only in `finalScore(forPlayerIndex:)`, and only until the game is restored. So it has to be saved with the score, which `readPosition` does.
+- The bridge accepts no move after the end (`canCommit`). Quackle would take it as a sign that the game goes on, and forget the bonus.
+
+### Changes to Quackle
+
+Each changed file says at the top what was changed and when; the GPL asks for that. Keep it up to date.
+
+- `NormalPlayer` (`computerplayer.*`, `computerplayercollection.cpp`) is this project's own. Quackle does not have it.
+- `Game::addPosition()` calls `incrementTurn()` without the history. With it, Quackle recounts the tiles from counters that start afresh when a game is restored. Near the end of a game that had been restored early, tiles jumped from one rack to the other: the bonus was wrong, or the game did not end. **Do not put it back when updating Quackle.** `testEndOfGamesRestartedEarly` checks it.
+- `incrementTurn()` refills the rack before it checks for six scoreless turns, so that an exchange as the last of them counts the tiles just drawn.
+- `game.h`: `setTurnNumber` is public; `setScorelessTurnsInARow` and `setGameOver` are new.
+- `move.cpp`: an assertion that no two moves in a list are alike is gone.
+
+## Board, rack and dragging
+
+- Tiles are moved with a `DragGesture` in the coordinate space "game" (defined in `GameView`), not with the system's drag and drop.
+- `BoardLayout` alone knows where the squares are, zoomed or not. The board is drawn with it, drops are looked up with it, and the opponent's tiles fly to where it says. It also limits panning. Do not calculate positions anywhere else: when three places did so, tiles landed in the wrong row.
+- `TurnActionsView` always has the same height, so that the board does not change its size when Submit appears.
+- A drag can be cancelled by the system, for example by a call, without `onEnded`. The views then call `cancelDrag()`. After a normal end that does nothing.
+- `resetTransientInteractionState` ends whatever the player was in the middle of (a drag, an exchange, choosing a letter) when the turn ends, an exchange begins, or another position arrives.
+- During the opponent's turn in an online game, tiles may be placed to try out a move. Its score is shown, but it cannot be played. `scoreMoveStringIgnoringRack` ignores only the rack check.
+- With VoiceOver, a tile is picked up with one tap and placed with another (`togglePickedUp`, `activateSquare`). A view with only an `onTapGesture` cannot be used with VoiceOver on the Mac: it needs an `accessibilityAction` as well.
+- While tiles are flying, `BoardView` hides their target squares, or they would be seen twice. If the player has zoomed in somewhere else, they fade away at the edge of the board.
+- One `.sheet(item:)` with `ActiveSheet`, never several `.sheet(isPresented:)` on one view.
+- To tell the player something, call `showError` or `showNotice`. `ContentView` shows the messages as alerts, on whichever screen is up, one after the other. When there was only room for one, a message that came while another was on screen was lost.
+- Submit uses a `Text` with `.fixedSize()`: on the Mac, the score was cut off without it.
+- The message "_UIReparentingView" in the console is a known problem of SwiftUI menus. Ignore it.
+
+## The AI
+
+- Two independent settings, both from 0 to 1:
+  - `skillLevel` (default 0.5): how good the moves are. It takes effect in the next new game; the running one keeps `gameSkillLevel`. Quackle's `NormalPlayer` gets a mean loss of 20/10/2 and a deviation of 8/6/2 points at 0/0.5/1, with straight lines in between.
+  - `bingoKnowledge` (default 0.10): which bingos the AI knows. It takes effect at once.
+- A bingo is known if its word is among the likeliest `bingoKnowledge` of all words **of the same length**, by the number of ways to draw its letters. The word is the whole word on the board (7 to 15 letters), not just the seven tiles laid. The result is always the same for the same word, and a higher setting only adds words. The table `kBingoQuantile` comes from the dictionary; run `tools/bingo_calib.py` again if that changes.
+- The AI takes the best 100 moves and chooses from those that it knows. With fewer candidates, a rich rack leaves nothing but bingos. If it knows none of the 100, it goes through every legal move, and plays a bingo it does not know only if there is nothing else.
+- `haveComputerPlay…` returns nil unless it is the computer's turn. It must never move for the player.
+- The move is saved as soon as the AI has made it, before its tiles have flown to the board.
+
+## Saving the AI game
+
+- The keys in UserDefaults are `savedGameState`, `aiSkillLevel` and `aiBingoKnowledge`. The game is saved after every move and when the app goes to the background.
+- `loadedGame` says which kind of game the bridge holds, and only an AI game is saved. `gameMode` cannot be used for that: it is `.ai` again as soon as an online game has been left, when the bridge still holds the online game. A forfeited game used to be saved over the AI game that way. While an online game waits for its first position (`isWaitingForOnlineGame`), `loadedGame` is `.none`, and no move is accepted.
+- A save must have exactly 100 tiles on the board, on the racks and in the bag (`isComplete`), or it is dropped.
+- New fields in `SavedGameState` and `MultiplayerGameState` must be read with `decodeIfPresent`, or older games can no longer be opened.
+- "New" and the start screen lose nothing: the start screen offers "Continue AI Game", and asks before a new game replaces the old one.
+
+## Online play
+
+`GameCenterManager` does all of it. Only two accounts can play each other: their IDs are in `FamilyMultiplayer`, and matches with anybody else are ignored (`isAllowedMatch`).
+
+### What Game Center does
+
+- `find(for:)` returns a match in which it is the local player's turn: either one that somebody else has opened, or a new one. **Others are offered a match only after its creator has finished the first turn.**
+- `matchData` can be nil although there is some. Ask with `loadMatchData()` before taking a match for a new one. `load(withID:)` can return an old copy.
+- `endTurn` does not check anything: whoever is on turn replaces the whole game.
+- `endMatchInTurn` needs an outcome for every player (after a tie, `.tied` for both). After a player has quit, the match stays open until the other one ends it. `remove()` is only for matches that are over.
+- A match with an empty seat has the status `.matching`. It is going on like any other.
+- Without `GKTurnTimeoutNone`, a player who does not move for a week is out.
+- Inviting a certain player does not work: that needs `loadFriends()` or `loadPlayers(forIdentifiers:)`, and both return nothing for these accounts, although they are friends. Hence `find(for:)` without recipients, and no `NSGKFriendListUsageDescription` in Info.plist.
+
+### Starting a game
+
+- **Whoever starts the game only deals, and the other player moves first.** The deal is the first turn and is sent at once (`deal`), so that the other player can join. In older versions the starter made the first move. Until it was sent, the other player could not join, and got a match of their own: that is how two separate games came about.
+- "Play Online" (`goOnline`): send an unsent move first; show how the last game ended, if the player has not seen it; go to the live game, if there is one (`bestLiveMatch`: joined ones first, then the one played last); otherwise `findMatch`.
+- If both start at the same moment, each waits in a match of their own. Then one of them has to look for the other's match (`opponentsMatch`) and move there (`moveOn`). The poll does that, 5 and 30 seconds after the match was opened. The "owner", the account with the smaller ID, leaves it to the other player at first, or they could swap places, and looks after 5 and 15 minutes, in case the other app is closed or old.
+- Do not look more often than necessary: it is done with `find(for:)`, which makes a new match if the opponent has not opened one. That match is withdrawn at once.
+- If there are two matches that both players have joined, both go on in the one played last.
+- Matches of our own that nobody has joined are withdrawn (`withdraw`), never ones that have been joined. If it is still our turn, the match is ended and not quit: quitting would pass the turn on, and so offer it to the other player. Only if Game Center refuses to end it does the app quit after all.
+- A game can be in Game History and still be open on Game Center, if its last move was made on another device and has not been sent from there. "Play Online" goes back to that game. Otherwise the opponent would wait for ever.
+
+### Sending a move
+
+- The move is first stored as `pendingTurn` (UserDefaults), then sent, and deleted only when it has arrived. It is tried three times, then again every 10 seconds, whatever the player is doing, and also at launch and when the app comes to the front. Only one is sent at a time.
+- Before sending, `relation(to:)` compares our game with the one on Game Center. If that one already has the move or more, there is nothing to send. If it has gone on differently, for example on another device of the same player, our move is dropped and the player is told. Without this comparison, a late retry erased newer moves.
+- `endMatchInTurn` sends the last move of a game, with the outcomes. It is kept until the match has really ended.
+
+### Receiving
+
+- During an online game the app asks every 3 seconds (`pollForMatchUpdate`), because events from Game Center do not always come.
+- An answer that lacks a move we have already seen is ignored for 30 seconds: it may be an old copy. If a match is missing from the list, that counts only after three answers in a row. In both cases the app then also asks for this one match before it believes the answer.
+- News changes the screen only if that online game is on it (`isOnScreen`). It must never pull the player out of the AI game or the start screen.
+- `finish` deals with a match that is over, however the app learns of it, whether by poll, by event, at launch or through "Play Online". It puts the game into Game History, tells the player once how it ended, if it is the game they were in, and ends the match if the opponent has only quit. A game in which not both players have made a move was only cancelled (`wasPlayed`), and is not recorded.
+- `MultiplayerGameState` is checked (100 tiles, two players, 15×15) before the game on screen is replaced (`isStructurallyValidMultiplayerState`).
+
+### Several devices
+
+- `activeMatchID` in iCloud's key-value store tells the user's other devices which match to open. It is separate for each Apple ID, so it never reaches the other player. Never store the ID of a match that has not been dealt: each device then stayed in its own empty match.
+- The AI game and the online game exist side by side. "Switch to AI Game" does not give up the online one, and the callback `onMultiplayerMoveCommitted` must survive the switch.
+
+## Game History
+
+- Each finished game has a key of its own in iCloud's key-value store, `ghRec_<id>`. With one shared list, two devices could overwrite each other's games.
+- Deleting leaves a mark, `ghDel_<id>`. `contains` and `record` respect it, or a deleted online game would come back, since Game Center goes on listing it. `retract` takes a game out without such a mark, when it turns out not to be over.
+- 200 games are shown and at most 400 kept. `deleteAll` goes through the stored keys, not through the 200 shown. (So far, nothing in the app calls it.)
+- An online game is stored under its match ID, so it appears once, no matter which device records it first. `archiveIfOver` records games that end on this device, and `finish` those that end elsewhere.
+- Tests use an in-memory `KeyValueStore`.
+
+## The Mac app
+
+- There is one `Window`, not a `WindowGroup`: every window would show the same game, and opening another one used to load everything again and crash. `initialize()` and `authenticate()` do nothing the second time.
+- Closing the window does not quit the app (`AppDelegate`), and the game goes on when it is opened again.

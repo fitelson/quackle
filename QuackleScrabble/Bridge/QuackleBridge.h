@@ -14,7 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *moveDescription;
 @property (nonatomic) int score;
 @property (nonatomic) double equity;
-@property (nonatomic) int moveType; // 0=place, 1=exchange, 2=pass, 3=nonmove
+@property (nonatomic) int moveType; // Quackle's Move::Action: 0=place, 2=exchange, 4=pass, 8=nonmove
 @property (nonatomic, copy) NSArray<QBTileInfo *> *placedTiles; // tiles placed on board (Place moves only)
 @end
 
@@ -24,21 +24,22 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *playerName;
 @property (nonatomic, copy) NSString *moveDescription;
 @property (nonatomic) int score;
-@property (nonatomic) int totalScore;
+// YES for the row Quackle adds when the game ends: the points for unplayed tiles.
+// That bonus is not in scoreForPlayerIndex:, only in finalScoreForPlayerIndex:.
+@property (nonatomic) BOOL isEndBonus;
 @end
 
 @interface QuackleBridge : NSObject
 
 + (instancetype)shared;
 
-// Initialization
-- (BOOL)initializeWithDataPath:(NSString *)dataPath lexicon:(NSString *)lexicon;
-
-// Staged initialization (for progress reporting)
+// Initialization, in stages (for progress reporting). Once finalized, the stages do nothing:
+// running them again would free tables that a move search may be reading.
 - (void)initStage1SetupWithDataPath:(NSString *)dataPath;
 - (BOOL)initStage2LoadDawg:(NSString *)lexicon;
 - (BOOL)initStage3LoadGaddag:(NSString *)lexicon;
-- (void)initStage4LoadStrategy:(NSString *)lexicon;
+// NO if any strategy table is missing. The AI still plays, but judges moves less well.
+- (BOOL)initStage4LoadStrategy:(NSString *)lexicon;
 - (void)initStageFinalize;
 
 // Game management
@@ -55,10 +56,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (int)letterMultiplierAtRow:(int)row col:(int)col;
 - (int)wordMultiplierAtRow:(int)row col:(int)col;
 
-// Current player
-- (NSString *)currentPlayerName;
+// Players
 - (BOOL)isCurrentPlayerHuman;
-- (NSArray<NSString *> *)currentPlayerRack;
 - (int)scoreForPlayerIndex:(int)index;
 // Endgame-adjusted score: at game over, includes the unplayed-tiles (deadwood)
 // bonus/penalty that Quackle stages but does not fold into the raw score. Equals
@@ -69,11 +68,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (int)finalScoreForPlayerIndex:(int)index;
 - (NSString *)nameForPlayerIndex:(int)index;
 - (int)numberOfPlayers;
-- (int)tilesRemainingInBag;
 - (BOOL)isGameOver;
-// Endgame safety net: finalize the game if the current player has played out (empty rack +
-// empty bag) but it wasn't detected at commit time. Returns YES if it just ended the game.
-- (BOOL)finalizeIfPlayedOut;
 - (int)turnNumber;
 - (int)scorelessTurns;
 
@@ -84,19 +79,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (int)validateMoveString:(NSString *)moveString;
 - (int)scoreMoveString:(NSString *)moveString;
 - (int)scoreMoveStringIgnoringRack:(NSString *)moveString;
+// These return whether a move was actually committed. (NO if it was refused, e.g. because the
+// game is over, or an exchange of no tiles or with fewer than 7 tiles in the bag.)
 - (BOOL)commitMoveString:(NSString *)moveString;
-// Return whether a move was actually committed (NO if refused, e.g. exchange with
-// fewer than a full rack in the bag, or a C++ exception).
 - (BOOL)commitPass;
 - (BOOL)commitExchangeWithTiles:(NSString *)tiles;
 
 // AI play
-// bingoKnowledge (0..1): fraction of bingo vocabulary the AI knows, ordered by
-// draw-probability (common-letter racks known first, rare-tile racks last). Deterministic.
+// bingoKnowledge (0..1): the fraction of all bingos that the AI knows. It knows the words whose
+// letters are the likeliest to be drawn, compared with the other words of the same length.
 - (nullable QBMoveInfo *)haveComputerPlayWithBingoKnowledge:(double)bingoKnowledge;
 
 // History
-- (int)historySize;
 - (NSArray<QBHistoryEntry *> *)moveHistory;
 
 // Current player index (0 or 1)

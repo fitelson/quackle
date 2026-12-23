@@ -6,7 +6,6 @@ options:
     macOS: "14.0"
   xcodeVersion: "16.3"
   createIntermediateGroups: true
-  generateSchemes: true
 
 settings:
   base:

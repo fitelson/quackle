@@ -2,7 +2,8 @@ import Foundation
 import Observation
 import SwiftUI
 
-// QuackleBridge is thread-safe via bridgeQueue serialization
+// The bridge has no locks of its own. QuackleEngine sees to it that the main thread and
+// bridgeQueue do not use it at the same time (see withBridgeSync).
 extension QuackleBridge: @unchecked Sendable {}
 
 enum ActiveSheet: Identifiable {
@@ -17,6 +18,12 @@ enum BonusType {
 enum GameMode {
     case ai
     case multiplayer
+}
+
+/// Which game the bridge is holding. Not always the same as `GameMode`: after a forfeit the
+/// start screen is up and the mode is `.ai`, but the online game is still in the bridge.
+enum LoadedGame {
+    case none, ai, online
 }
 
 struct TileModel: Identifiable, Equatable {
@@ -55,6 +62,12 @@ struct PlayerModel {
     let score: Int
 }
 
+/// Something that the player is told in an alert.
+struct AlertMessage: Equatable {
+    let title: String
+    let text: String
+}
+
 enum DragSource: Equatable {
     case rack(tileId: UUID)
     case board(row: Int, col: Int)
@@ -72,10 +85,16 @@ class QuackleEngine {
     var tilesInBag: Int = 100
     var opponentTileCount: Int = 7
     var turnNumber: Int = 0
-    var errorMessage: String? = nil
     var isInitialized: Bool = false
     var loadingProgress: Double = 0.0
     var loadingStatus: String = ""
+    /// Why the app cannot start. The loading screen goes on showing it.
+    private(set) var loadingError: String? = nil
+
+    /// The message that is on screen (ContentView shows it). Later ones wait until it is closed.
+    private(set) var message: AlertMessage? = nil
+    private var waitingMessages: [AlertMessage] = []
+    private var isAlertClosing = false
 
     // Tile placement state
     var tentativePlacements: [TilePlacement] = []
@@ -93,40 +112,48 @@ class QuackleEngine {
     var activeDragIsBlank: Bool = false
     var activeDragPoints: Int = 0
     var activeDragLocation: CGPoint = .zero
-    var boardGridOrigin: CGPoint = .zero
-    var boardSquareSizeForDrag: CGFloat = 0
-    var boardGeoFrame: CGRect = .zero
-    var boardZoomScale: CGFloat = 1.0
-    var boardZoomAnchor: UnitPoint = .center
-    var boardPanOffset: CGSize = .zero
+    var boardLayout = BoardLayout()  // where the squares are on screen, zoom and pan included
     var rackFrame: CGRect = .zero
+    /// VoiceOver only: the rack tile that will go on the next square chosen.
+    var pickedUpTileID: UUID? = nil
     var rackReorderIndex: Int? = nil  // live preview index during rack drag
     var isExchangeMode: Bool = false  // exchange tile selection mode
     var exchangeSelectedIds: Set<UUID> = []  // rack tiles selected for exchange
-    var skillLevel: Double = 0.5  // 0=low, 0.5=medium, 1=high
+    /// How strong the AI will be in the next new game: 0 = low, 0.5 = medium, 1 = high.
+    var skillLevel: Double = 0.5 {
+        didSet { defaults.set(skillLevel, forKey: Self.skillLevelKey) }
+    }
+    /// How strong the AI is in the AI game that is loaded: the `skillLevel` it was started with.
+    private(set) var gameSkillLevel: Double = 0.5
+    /// Fraction (0–1) of bingo words the AI "knows". Set independently of skillLevel, with its
+    /// own slider: skillLevel controls move quality (meanLoss/stdDev), this controls bingo
+    /// vocabulary, and it is passed to the bridge anew for every AI turn.
+    var bingoKnowledge: Double = 0.10 {
+        didSet { defaults.set(bingoKnowledge, forKey: Self.bingoKnowledgeKey) }
+    }
     var moveHistory: [MoveHistoryEntry] = []
     var topMoves: [MoveModel] = []
     var humanFirst: Bool = true
     var showModeSelection: Bool = false
 
-    // Multiplayer state
     var gameMode: GameMode = .ai
+    private(set) var loadedGame: LoadedGame = .none
+
+    // Multiplayer state
     var localPlayerIndex: Int = 0
     var multiplayerPlayer1ID: String = ""
     var multiplayerPlayer2ID: String = ""
     var multiplayerMatchID: String = ""
-    var consecutiveScorelessTurns: Int = 0
     var onMultiplayerMoveCommitted: (() -> Void)?
-    /// Win/loss/tie message shown when a multiplayer game ends (nil otherwise).
+    /// Who won, once the game is over (nil otherwise).
     var gameResultMessage: String?
 
     /// Finished-game archive (set by the app). Recorded once per game when it ends.
     var historyStore: GameHistoryStore?
-    /// Guards recordGameOverIfNeeded() so a game is archived exactly once — set true when
+    /// Guards archiveIfOver() so a game is archived exactly once — set true when
     /// a game ends (or when an already-over game is loaded, so reloads don't re-record),
     /// reset false when a fresh game starts.
     private var hasRecordedGameOver = false
-
 
     var isLocalPlayerTurn: Bool = true
 
@@ -134,7 +161,9 @@ class QuackleEngine {
     var isAnimatingAIMove: Bool = false
     var aiAnimPhase: Int = 0  // 0=face-down at rack, 1=face-up at rack, 2=face-up flying to board
     var aiAnimTiles: [AIAnimTile] = []
-    var opponentRackOrigin: CGPoint = .zero  // top-left of opponent rack in "game" space
+    var opponentRackOrigin: CGPoint = .zero  // middle of opponent rack in "game" space
+    /// Off in the unit tests, which play whole games.
+    var animatesMoves = true
     private var animationTask: Task<Void, Never>?
     /// Tracks the in-flight AI compute/trigger so a game (re)start can invalidate it.
     private var aiTriggerTask: Task<Void, Never>?
@@ -147,6 +176,19 @@ class QuackleEngine {
 
     private let bridge: QuackleBridge = QuackleBridge.shared()
     private let bridgeQueue = DispatchQueue(label: "com.bef.quackle.bridge")
+    private var hasStartedLoading = false
+
+    /// Holds the saved AI game and the two AI settings. The tests pass one of their own.
+    private let defaults: UserDefaults
+    private static let savedGameKey = "savedGameState"
+    private static let skillLevelKey = "aiSkillLevel"
+    private static let bingoKnowledgeKey = "aiBingoKnowledge"
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let stored = defaults.object(forKey: Self.skillLevelKey) as? Double { skillLevel = stored }
+        if let stored = defaults.object(forKey: Self.bingoKnowledgeKey) as? Double { bingoKnowledge = stored }
+    }
 
     /// Run a destructive bridge mutation (new game / restore — which `delete _game`).
     /// If a `haveComputerPlay` is actually on the queue, serialize behind it via
@@ -163,15 +205,15 @@ class QuackleEngine {
         }
     }
 
-    /// Clear transient interaction state that must not survive a state reload (e.g. an
-    /// opponent move arriving via poll while you were exchanging/dragging/picking a blank).
-    /// Cancels an in-flight hypothetical drag cleanly rather than letting endDrag drop it
-    /// against rebuilt (new-UUID) rack tiles.
+    /// Clear what the player was in the middle of: a drag, an exchange, choosing a letter for a
+    /// blank. Called when the player's turn ends, when an exchange begins, and when a game is
+    /// (re)loaded, such as when an opponent's move arrives. A tile still under the finger would
+    /// otherwise land on a board that has changed, and an exchange would stay open into the next
+    /// turn.
     private func resetTransientInteractionState() {
-        isExchangeMode = false
-        exchangeSelectedIds = []
-        activeDragSource = nil
-        rackReorderIndex = nil
+        cancelExchange()
+        cancelDrag()
+        pickedUpTileID = nil
         if activeSheet == .blankPicker { activeSheet = nil }
         pendingBlankRow = -1
         pendingBlankCol = -1
@@ -196,23 +238,42 @@ class QuackleEngine {
     private var canCommitCurrentTurn: Bool {
         guard !isGameOver else { return false }
         switch gameMode {
-        case .ai: return isHumanTurn
-        case .multiplayer: return isLocalPlayerTurn
+        case .ai: return loadedGame == .ai && isHumanTurn
+        case .multiplayer: return loadedGame == .online && isLocalPlayerTurn
         }
     }
 
+    /// True while an online game has been opened whose first position has not arrived.
+    var isWaitingForOnlineGame: Bool { gameMode == .multiplayer && loadedGame == .none }
+
+    /// Whether tiles may be moved about: on your own turn, and in an online game also during
+    /// the opponent's turn, to try out moves. Never on a finished board.
+    private var canPlaceTiles: Bool {
+        !isGameOver && !isAnimatingAIMove && (gameMode == .multiplayer || isLocalPlayerTurn)
+    }
+
+    /// The local player's index in `players`: 0 for whoever moves first.
+    var localIndex: Int {
+        gameMode == .multiplayer ? localPlayerIndex : (humanFirst ? 0 : 1)
+    }
+
+    /// Load the dictionary and the saved game. Does nothing the second time: on the Mac, every
+    /// window that opens calls this.
     func initialize() {
+        guard !hasStartedLoading else { return }
         guard let dataPath = Bundle.main.path(forResource: "data", ofType: nil) else {
-            errorMessage = "Could not find data directory in bundle"
+            loadingError = "Could not find data directory in bundle"
             return
         }
+        hasStartedLoading = true
+        loadingError = nil
 
         // Clear saved AI game if app version changed (avoids stale state)
         let currentBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
-        let savedBuild = UserDefaults.standard.string(forKey: "lastAppBuild") ?? ""
+        let savedBuild = defaults.string(forKey: "lastAppBuild") ?? ""
         if currentBuild != savedBuild {
-            UserDefaults.standard.removeObject(forKey: "savedGameState")
-            UserDefaults.standard.set(currentBuild, forKey: "lastAppBuild")
+            defaults.removeObject(forKey: Self.savedGameKey)
+            defaults.set(currentBuild, forKey: "lastAppBuild")
         }
 
         loadingStatus = "Setting up engine..."
@@ -233,7 +294,8 @@ class QuackleEngine {
                 queue.async { c.resume(returning: bridge.initStage2LoadDawg(lexicon)) }
             }
             guard dawgOK else {
-                self.errorMessage = "Failed to load dictionary"
+                self.loadingError = "Failed to load dictionary"
+                self.hasStartedLoading = false
                 return
             }
             self.loadingProgress = 0.50
@@ -248,8 +310,11 @@ class QuackleEngine {
             self.loadingProgress = 0.75
             self.loadingStatus = "Loading strategy..."
 
-            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-                queue.async { bridge.initStage4LoadStrategy(lexicon); c.resume() }
+            let strategyOK = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                queue.async { c.resume(returning: bridge.initStage4LoadStrategy(lexicon)) }
+            }
+            if !strategyOK {
+                print("[QuackleEngine] Warning: strategy tables missing — the AI will judge moves less well")
             }
             self.loadingProgress = 0.90
             self.loadingStatus = "Starting game..."
@@ -259,56 +324,107 @@ class QuackleEngine {
             }
             self.loadingProgress = 1.0
             self.isInitialized = true
-            // If a multiplayer game was already restored during init (e.g. an
-            // inbound turn event that waited on isInitialized), don't clobber it
-            // with a saved AI game / mode selection.
-            if self.gameMode != .multiplayer {
-                if !self.loadSavedGame() {
-                    self.showModeSelection = true
-                }
-            }
+            if !self.loadSavedGame() { self.showModeSelection = true }
         }
     }
 
+    /// Start a new AI game. This replaces the saved one: the start screen asks first.
     func startNewGame() {
-        UserDefaults.standard.removeObject(forKey: "savedGameState")
+        defaults.removeObject(forKey: Self.savedGameKey)
         // Invalidate any in-flight AI work and serialize the destructive bridge
         // mutation behind it (it deletes _game) so it can't run while a previous
         // haveComputerPlay is still using the old _game on the bridge queue.
-        cancelAIWork()
-        resetTransientInteractionState()
-        withBridgeSync { self.bridge.startNewGame(withHumanName: "You", aiMeanLoss: self.skillMeanLoss, aiStdDev: self.skillStdDev) }
+        prepareForGame(sameAsBefore: false)
+        gameSkillLevel = skillLevel
+        let meanLoss = skillMeanLoss, stdDev = skillStdDev
+        withBridgeSync { self.bridge.startNewGame(withHumanName: "You", aiMeanLoss: meanLoss, aiStdDev: stdDev) }
+        guard bridge.numberOfPlayers() == 2 else {
+            showBridgeFailure("Could not start a new game.")
+            return
+        }
+        loadedGame = .ai
         gameMode = .ai
         showModeSelection = false
-        tentativePlacements = []
         moveHistory = []
-        errorMessage = nil
-        gameResultMessage = nil  // never show a stale multiplayer verdict on an AI game
-        isAnimatingAIMove = false
-        aiAnimTiles = []
-        aiAnimPhase = 0
-        consecutiveScorelessTurns = 0
         hasRecordedGameOver = false  // fresh game → its eventual game-over will be archived
         // NOTE: Do NOT clear onMultiplayerMoveCommitted here — it must survive
         // across game mode switches so multiplayer moves always get submitted.
         refreshState()
-        if !isHumanTurn {
-            let gen = aiGeneration
-            Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard gen == self.aiGeneration else { return }  // a newer game started
-                self.triggerAIIfNeeded()
-            }
+        triggerAISoon()
+    }
+
+    /// Clear the previous game off the screen before another one is put in the bridge. Pass
+    /// true if it is the same game again with a new move: the player's zoom and the order of
+    /// the tiles on the rack are then kept.
+    private func prepareForGame(sameAsBefore: Bool) {
+        cancelAIWork()
+        resetTransientInteractionState()
+        clearTentativePlacements()
+        gameResultMessage = nil
+        if !sameAsBefore {
+            rack = []
+            availableRack = []
+            boardLayout = boardLayout.zoomedOut()
+        }
+    }
+
+    /// The bridge could not set up a game, and has thrown away the one it had.
+    private func showBridgeFailure(_ message: String) {
+        loadedGame = .none
+        gameMode = .ai
+        isGameOver = false
+        showModeSelection = true
+        showError(message)
+    }
+
+    /// If it is the AI's turn, let it move after a short pause.
+    private func triggerAISoon() {
+        guard !isHumanTurn, !isGameOver else { return }
+        let gen = aiGeneration
+        Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard gen == self.aiGeneration else { return }  // a newer game started
+            self.triggerAIIfNeeded()
+        }
+    }
+
+    // MARK: - Messages
+
+    func showError(_ text: String) { show(AlertMessage(title: "Error", text: text)) }
+
+    /// Tell the player news about an online game.
+    func showNotice(_ text: String) { show(AlertMessage(title: "Online Game", text: text)) }
+
+    /// Messages are shown one after the other: one that arrives while another is on screen used
+    /// to be lost.
+    private func show(_ new: AlertMessage) {
+        guard new != message, !waitingMessages.contains(new) else { return }
+        waitingMessages.append(new)
+        showNextMessage()
+    }
+
+    private func showNextMessage() {
+        guard message == nil, !isAlertClosing, !waitingMessages.isEmpty else { return }
+        message = waitingMessages.removeFirst()
+    }
+
+    /// The player has closed the alert.
+    func messageWasRead() {
+        guard message != nil else { return }
+        message = nil
+        // SwiftUI does not show an alert that comes while the last one is still closing.
+        isAlertClosing = true
+        Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            isAlertClosing = false
+            showNextMessage()
         }
     }
 
     // MARK: - Drag and Drop
 
     func startDragFromRack(tile: TileModel) {
-        // Allow on your own turn, or in multiplayer off-turn for hypothetical moves —
-        // but never on a finished board.
-        let canDrag = !isGameOver && (gameMode == .multiplayer || isLocalPlayerTurn)
-        guard !isAnimatingAIMove, canDrag else { return }
+        guard canPlaceTiles else { return }
         activeDragSource = .rack(tileId: tile.id)
         activeDragLetter = tile.isBlank ? "?" : tile.letter
         activeDragIsBlank = tile.isBlank
@@ -319,15 +435,20 @@ class QuackleEngine {
     }
 
     func startDragFromBoard(row: Int, col: Int) {
-        // Allow on your own turn, or in multiplayer off-turn for hypothetical moves —
-        // but never on a finished board.
-        let canDrag = !isGameOver && (gameMode == .multiplayer || isLocalPlayerTurn)
-        guard !isAnimatingAIMove, canDrag else { return }
+        guard canPlaceTiles else { return }
         guard let placement = tentativeLetterAt(row: row, col: col) else { return }
         activeDragSource = .board(row: row, col: col)
         activeDragLetter = placement.isBlank ? placement.letter.lowercased() : placement.letter
         activeDragIsBlank = placement.isBlank
         activeDragPoints = placement.isBlank ? 0 : (TileModel.tilePoints[placement.letter.uppercased()] ?? 0)
+    }
+
+    /// Put a dragged tile back where it came from. SwiftUI does not report the end of a drag
+    /// that the system cancels (when a call comes in, for example), so the views call this
+    /// whenever a drag is no longer going on. After a normal end there is nothing left to do.
+    func cancelDrag() {
+        activeDragSource = nil
+        rackReorderIndex = nil
     }
 
     func moveRackTile(tileId: UUID, toVisualIndex: Int) {
@@ -385,56 +506,65 @@ class QuackleEngine {
     func endDrag() {
         guard let source = activeDragSource else { return }
         let finalReorderIndex = rackReorderIndex
-        rackReorderIndex = nil
-        defer { activeDragSource = nil }
+        cancelDrag()
+        // The turn may have ended, or the game, while the tile was in the air.
+        guard canPlaceTiles else { return }
 
-        // Transform drag location from visual space back to unzoomed board space
-        var point = activeDragLocation
-        point.x -= boardPanOffset.width
-        point.y -= boardPanOffset.height
-        if boardZoomScale != 1.0 {
-            let anchorX = boardGeoFrame.minX + boardZoomAnchor.x * boardGeoFrame.width
-            let anchorY = boardGeoFrame.minY + boardZoomAnchor.y * boardGeoFrame.height
-            point.x = (point.x - anchorX) / boardZoomScale + anchorX
-            point.y = (point.y - anchorY) / boardZoomScale + anchorY
-        }
-
-        let step = boardSquareSizeForDrag + 0.5
-        let relX = point.x - boardGridOrigin.x
-        let relY = point.y - boardGridOrigin.y
-        // Int() truncates toward zero, so a drop just above/left of the grid would map
-        // to row/col 0 (landing on A1) — treat negatives as off-board instead.
-        let col = relX >= 0 ? Int(relX / step) : -1
-        let row = relY >= 0 ? Int(relY / step) : -1
-
-        let onBoard = row >= 0 && row < board.count &&
-                      col >= 0 && col < (board.first?.count ?? 0)
-        let validTarget = onBoard &&
-                          board[row][col].letter == nil &&
-                          tentativeLetterAt(row: row, col: col) == nil
+        let target = boardLayout.square(at: activeDragLocation)
 
         switch source {
         case .rack(let tileId):
-            if validTarget {
-                guard let tile = availableRack.first(where: { $0.id == tileId }) else { return }
-                if tile.isBlank {
-                    pendingBlankRow = row
-                    pendingBlankCol = col
-                    activeSheet = .blankPicker
-                } else {
-                    placeTile(letter: tile.letter, isBlank: false, atRow: row, col: col)
-                }
+            guard let tile = availableRack.first(where: { $0.id == tileId }) else { return }
+            if let target, isFree(row: target.row, col: target.col) {
+                place(tile, row: target.row, col: target.col)
             } else if let targetIndex = finalReorderIndex, availableRack.count > 1 {
                 moveRackTile(tileId: tileId, toVisualIndex: targetIndex)
             }
 
         case .board(let fromRow, let fromCol):
-            if validTarget {
-                moveTentativeTile(fromRow: fromRow, fromCol: fromCol, toRow: row, toCol: col)
-            } else if !onBoard {
+            if let target {
+                if isFree(row: target.row, col: target.col) {
+                    moveTentativeTile(fromRow: fromRow, fromCol: fromCol, toRow: target.row, toCol: target.col)
+                }
+            } else {
                 // Dropped outside board — return tile to rack
                 removeTentativeTile(atRow: fromRow, col: fromCol)
             }
+        }
+    }
+
+    /// Whether a tile can be put on this square: it is on the board and nothing is there yet.
+    private func isFree(row: Int, col: Int) -> Bool {
+        guard row >= 0, row < board.count, col >= 0, col < board[row].count else { return false }
+        return board[row][col].letter == nil && tentativeLetterAt(row: row, col: col) == nil
+    }
+
+    /// Put a rack tile on a free square. For a blank, first ask which letter it stands for.
+    private func place(_ tile: TileModel, row: Int, col: Int) {
+        if tile.isBlank {
+            pendingBlankRow = row
+            pendingBlankCol = col
+            activeSheet = .blankPicker
+        } else {
+            placeTile(letter: tile.letter, isBlank: false, atRow: row, col: col)
+        }
+    }
+
+    // VoiceOver cannot drag. Its users double-tap a rack tile to pick it up, then a square.
+
+    func togglePickedUp(_ tile: TileModel) {
+        guard canPlaceTiles else { return }
+        pickedUpTileID = pickedUpTileID == tile.id ? nil : tile.id
+    }
+
+    /// Puts the picked-up tile on a square, or takes back a tile that was put there this turn.
+    func activateSquare(row: Int, col: Int) {
+        guard canPlaceTiles else { return }
+        if tentativeLetterAt(row: row, col: col) != nil {
+            removeTentativeTile(atRow: row, col: col)
+        } else if let tile = availableRack.first(where: { $0.id == pickedUpTileID }), isFree(row: row, col: col) {
+            pickedUpTileID = nil
+            place(tile, row: row, col: col)
         }
     }
 
@@ -451,12 +581,8 @@ class QuackleEngine {
     }
 
     func placeTile(letter: String, isBlank: Bool, atRow row: Int, col: Int) {
-        // Bounds-check defensively — callers (blank picker, drag) can race a board reload.
-        guard row >= 0, row < board.count, col >= 0, col < (board.first?.count ?? 0) else { return }
-        // Don't place on occupied squares
-        if board[row][col].letter != nil { return }
-        // Don't place on already-tentatively-placed squares
-        if tentativePlacements.contains(where: { $0.row == row && $0.col == col }) { return }
+        // Check again: the board can be reloaded while the blank picker is up.
+        guard isFree(row: row, col: col) else { return }
 
         tentativePlacements.append(TilePlacement(row: row, col: col, letter: letter, isBlank: isBlank))
         updateAvailableRack()
@@ -479,8 +605,7 @@ class QuackleEngine {
 
     private func moveTentativeTile(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
         guard let idx = tentativePlacements.firstIndex(where: { $0.row == fromRow && $0.col == fromCol }) else { return }
-        if board[toRow][toCol].letter != nil { return }
-        if tentativePlacements.contains(where: { $0.row == toRow && $0.col == toCol }) { return }
+        guard isFree(row: toRow, col: toCol) else { return }
 
         let old = tentativePlacements[idx]
         tentativePlacements[idx] = TilePlacement(row: toRow, col: toCol, letter: old.letter, isBlank: old.isBlank)
@@ -522,14 +647,13 @@ class QuackleEngine {
 
     func commitTentativeMove() {
         guard !tentativePlacements.isEmpty else { return }
-        errorMessage = nil
         guard canCommitCurrentTurn else {
-            errorMessage = "It is not your turn"
+            showError("It is not your turn")
             return
         }
 
         guard let moveString = buildMoveString() else {
-            errorMessage = "Invalid tile placement — tiles must be in a line"
+            showError("Invalid tile placement — tiles must be in a line")
             return
         }
 
@@ -537,26 +661,25 @@ class QuackleEngine {
 
         // Defer commit to avoid SwiftUI mutation during render
         Task {
-            let committed = self.bridge.commitMove(moveString)
-            if committed {
-                self.tentativePlacements = []
-                // Read the scoreless count back from the engine (authoritative; a
-                // 0-point place move still counts as scoreless there) instead of
-                // assuming a place move always resets it.
-                self.consecutiveScorelessTurns = Int(self.bridge.scorelessTurns())
-                self.refreshState()
-                // Accumulate history for BOTH modes (the bridge only holds moves since
-                // the last restore, so a full-replace would lose pre-restore history).
-                self.appendLatestMoveToHistory()
-                switch self.gameMode {
-                case .multiplayer:
-                    self.onMultiplayerMoveCommitted?()
-                case .ai:
-                    self.triggerAIIfNeeded()
-                }
+            // A second tap on Submit, or a move from the opponent, may have come in between.
+            guard self.canCommitCurrentTurn, !self.tentativePlacements.isEmpty else { return }
+            if self.bridge.commitMove(moveString) {
+                self.finishLocalMove()
             } else {
-                self.errorMessage = "Invalid move: \(moveString)"
+                self.showError("Invalid move: \(moveString)")
             }
+        }
+    }
+
+    /// The local player's move, exchange or pass is in the bridge. Show the new position and
+    /// hand the turn over.
+    private func finishLocalMove() {
+        resetTransientInteractionState()
+        clearTentativePlacements()
+        refreshState()
+        switch gameMode {
+        case .multiplayer: onMultiplayerMoveCommitted?()
+        case .ai: triggerAIIfNeeded()
         }
     }
 
@@ -571,8 +694,14 @@ class QuackleEngine {
         // Determine direction
         let horizontal: Bool
         if sorted.count == 1 {
-            // Single tile: default to horizontal
-            horizontal = true
+            // A single tile: the direction in which it has neighbours. The score and the words
+            // that are checked are the same either way, but the move list shows the main word.
+            let (row, col) = (sorted[0].row, sorted[0].col)
+            func isTaken(_ r: Int, _ c: Int) -> Bool {
+                board.indices.contains(r) && board[r].indices.contains(c) && board[r][c].letter != nil
+            }
+            let beside = isTaken(row, col - 1) || isTaken(row, col + 1)
+            horizontal = beside || !(isTaken(row - 1, col) || isTaken(row + 1, col))
         } else {
             let sameRow = sorted.allSatisfy { $0.row == sorted[0].row }
             let sameCol = sorted.allSatisfy { $0.col == sorted[0].col }
@@ -674,25 +803,27 @@ class QuackleEngine {
 
     // MARK: - Skill Level
 
-    // Maps skillLevel (0-1) to NormalPlayer parameters
+    // Maps a skill level (0-1) to NormalPlayer parameters
     // Low (0): δ=20, σ=8 — loses ~20 points/turn, very erratic
     // Medium (0.5): δ=10, σ=6 — loses ~10 points/turn
     // High (1): δ=2, σ=2 — near-perfect play
-    var skillMeanLoss: Double { skillCurve(low: 20.0, medium: 10.0, high: 2.0) }
-    var skillStdDev: Double { skillCurve(low: 8.0, medium: 6.0, high: 2.0) }
+    var skillMeanLoss: Double { Self.meanLoss(atSkill: skillLevel) }
+    var skillStdDev: Double { Self.stdDev(atSkill: skillLevel) }
 
-    private func skillCurve(low: Double, medium: Double, high: Double) -> Double {
-        let clamped = min(max(skillLevel, 0.0), 1.0)
+    private static func meanLoss(atSkill skill: Double) -> Double {
+        skillCurve(skill, low: 20.0, medium: 10.0, high: 2.0)
+    }
+
+    private static func stdDev(atSkill skill: Double) -> Double {
+        skillCurve(skill, low: 8.0, medium: 6.0, high: 2.0)
+    }
+
+    private static func skillCurve(_ skill: Double, low: Double, medium: Double, high: Double) -> Double {
+        let clamped = min(max(skill, 0.0), 1.0)
         if clamped <= 0.5 {
             return low + ((medium - low) * (clamped / 0.5))
         }
         return medium + ((high - medium) * ((clamped - 0.5) / 0.5))
-    }
-
-    var skillLabel: String {
-        if skillLevel < 0.25 { return "Low" }
-        if skillLevel < 0.75 { return "Medium" }
-        return "High"
     }
 
     // MARK: - History
@@ -701,39 +832,25 @@ class QuackleEngine {
     /// and append any new entries to the accumulated moveHistory. Used by BOTH
     /// AI and multiplayer modes — a full-replace would lose pre-restore history.
     private func appendLatestMoveToHistory() {
-        let entries = bridge.moveHistory()
-        let numPlayers = Int(bridge.numberOfPlayers())
-        for entry in entries {
-            let idx = Int(entry.playerIndex)
-            // Attribute the running total by player INDEX (name can collide). Fall
-            // back to name only for legacy entries lacking a valid index.
-            var totalScore = Int(entry.totalScore)
-            if idx >= 0 && idx < numPlayers {
-                totalScore = Int(bridge.score(forPlayerIndex: Int32(idx)))
-            } else {
-                for i in 0..<numPlayers where bridge.name(forPlayerIndex: Int32(i)) == entry.playerName {
-                    totalScore = Int(bridge.score(forPlayerIndex: Int32(i)))
-                    break
-                }
+        for entry in bridge.moveHistory() {
+            let index = Int(entry.playerIndex)
+            let turn = Int(entry.turn)
+            // Dedup on (turn, playerIndex); legacy entries have no index, so go by the name.
+            let exists = moveHistory.contains { e in
+                e.turn == turn && (e.playerIndex >= 0 ? e.playerIndex == index : e.playerName == entry.playerName)
             }
-            let newEntry = MoveHistoryEntry(
-                turn: Int(entry.turn),
-                playerIndex: idx,
+            guard !exists else { continue }
+            // The bonus for unplayed tiles is only in the final score.
+            let total = entry.isEndBonus ? bridge.finalScore(forPlayerIndex: entry.playerIndex)
+                                         : bridge.score(forPlayerIndex: entry.playerIndex)
+            moveHistory.append(MoveHistoryEntry(
+                turn: turn,
+                playerIndex: index,
                 playerName: entry.playerName,
                 moveDescription: entry.moveDescription,
                 score: Int(entry.score),
-                totalScore: totalScore
-            )
-            // Dedup on (turn, playerIndex) when both indices are known; otherwise
-            // fall back to (turn, playerName) for legacy entries.
-            let exists = moveHistory.contains { e in
-                guard e.turn == newEntry.turn else { return false }
-                if e.playerIndex >= 0 && idx >= 0 { return e.playerIndex == idx }
-                return e.playerName == newEntry.playerName
-            }
-            if !exists {
-                moveHistory.append(newEntry)
-            }
+                totalScore: Int(total)
+            ))
         }
     }
 
@@ -746,6 +863,7 @@ class QuackleEngine {
     // MARK: - Top Moves
 
     func generateTopMoves() {
+        guard canCommitCurrentTurn else { return }  // the AI may be using the bridge
         topMoves = kibitz(count: 50)
         activeSheet = .topMoves
     }
@@ -760,9 +878,9 @@ class QuackleEngine {
     // MARK: - Exchange
 
     func enterExchangeMode() {
+        resetTransientInteractionState()
         clearTentativePlacements()
         isExchangeMode = true
-        exchangeSelectedIds = []
     }
 
     func cancelExchange() {
@@ -788,64 +906,40 @@ class QuackleEngine {
                 letters += tile.isBlank ? "?" : tile.letter
             }
         }
-
-        isExchangeMode = false
-        exchangeSelectedIds = []
         exchangeTiles(letters)
-    }
-
-    // MARK: - Text-based moves
-
-
-    func pass() {
-        guard canCommitCurrentTurn else {
-            errorMessage = "It is not your turn"
-            return
-        }
-        tentativePlacements = []
-        guard bridge.commitPass() else {
-            errorMessage = "Couldn't pass."
-            refreshState()
-            return
-        }
-        consecutiveScorelessTurns = Int(bridge.scorelessTurns())
-        refreshState()
-        appendLatestMoveToHistory()
-        switch gameMode {
-        case .multiplayer:
-            onMultiplayerMoveCommitted?()
-        case .ai: triggerAIIfNeeded()
-        }
     }
 
     func exchangeTiles(_ tiles: String) {
         guard canCommitCurrentTurn else {
-            errorMessage = "It is not your turn"
+            showError("It is not your turn")
             return
         }
-        tentativePlacements = []
-        // If the bridge refused (e.g. fewer than 7 tiles left in the bag), don't
-        // advance the turn / submit an unchanged state as if a move occurred.
+        // The bridge refuses to exchange nothing, and to exchange anything when fewer than 7
+        // tiles are left in the bag.
         guard bridge.commitExchange(withTiles: tiles) else {
-            errorMessage = "Can't exchange — not enough tiles left in the bag."
-            refreshState()
+            cancelExchange()
+            showError(tiles.isEmpty ? "Choose the tiles to exchange first."
+                                    : "Can't exchange — not enough tiles left in the bag.")
             return
         }
-        consecutiveScorelessTurns = Int(bridge.scorelessTurns())
-        refreshState()
-        appendLatestMoveToHistory()
-        switch gameMode {
-        case .multiplayer:
-            onMultiplayerMoveCommitted?()
-        case .ai: triggerAIIfNeeded()
-        }
+        finishLocalMove()
     }
 
-    // Fraction (0–1) of bingo words the AI "knows" — set independently of skillLevel via
-    // its own slider. skillLevel controls move quality (meanLoss/stdDev); this controls
-    // bingo vocabulary, passed per turn to haveComputerPlayWithBingoKnowledge:. Default
-    // 0.10 matches the old skill-0.5 behavior. Persisted in SavedGameState.
-    var bingoKnowledge: Double = 0.10
+    // MARK: - Pass
+
+    func pass() {
+        guard canCommitCurrentTurn else {
+            showError("It is not your turn")
+            return
+        }
+        guard bridge.commitPass() else {
+            showError("Couldn't pass.")
+            return
+        }
+        finishLocalMove()
+    }
+
+    // MARK: - The AI's turn
 
     private func triggerAIIfNeeded() {
         guard !isHumanTurn, !isGameOver, gameMode == .ai else { return }
@@ -867,23 +961,23 @@ class QuackleEngine {
             // Discard a stale result: a new game/restore (or cancellation) happened
             // while the AI was thinking, so this move belongs to a game that's gone.
             guard !Task.isCancelled, gen == self.aiGeneration else { return }
+            if result == nil, !bridge.isGameOver(), !bridge.isCurrentPlayerHuman(), bridge.commitPass() {
+                // Never seen to happen, but without this the game would wait for the AI forever.
+                self.showError("The AI could not find a move, so it passed.")
+            }
+            // The AI's move is in the bridge. Save the game with it now, not after the
+            // animation: the app may be closed in the meantime.
+            self.recordPosition()
             if let result, result.moveType == 0, !result.placedTiles.isEmpty {
-                self.animateAIMove(tiles: result.placedTiles)
+                let tiles = result.placedTiles.enumerated().map { i, t in
+                    AIAnimTile(letter: t.letter, isBlank: t.isBlank, points: Int(t.points),
+                               targetRow: Int(t.row), targetCol: Int(t.col), rackIndex: i)
+                }
+                self.animateMove(tiles) { self.refreshState() }
             } else {
                 self.refreshState()
             }
-            // The AI's move is already committed in the bridge — record it so AI
-            // history accumulates and persists (mirrors the human-commit path).
-            self.appendLatestMoveToHistory()
         }
-    }
-
-    func boardPositionForSquare(row: Int, col: Int) -> CGPoint {
-        let step = boardSquareSizeForDrag + 0.5
-        return CGPoint(
-            x: boardGridOrigin.x + CGFloat(col) * step + boardSquareSizeForDrag / 2,
-            y: boardGridOrigin.y + CGFloat(row) * step + boardSquareSizeForDrag / 2
-        )
     }
 
     func rackPositionForIndex(_ index: Int, tileWidth: CGFloat, spacing: CGFloat, totalCount: Int) -> CGPoint {
@@ -895,17 +989,13 @@ class QuackleEngine {
         )
     }
 
-    private func animateAIMove(tiles: [QBTileInfo]) {
-        aiAnimTiles = tiles.enumerated().map { i, t in
-            AIAnimTile(
-                letter: t.letter,
-                isBlank: t.isBlank,
-                points: Int(t.points),
-                targetRow: Int(t.row),
-                targetCol: Int(t.col),
-                rackIndex: i
-            )
+    /// Show the opponent's tiles moving from the rack to the board, then call `completion`.
+    private func animateMove(_ tiles: [AIAnimTile], then completion: @escaping () -> Void = {}) {
+        guard animatesMoves else {
+            completion()
+            return
         }
+        aiAnimTiles = tiles
         aiAnimPhase = 0
         isAnimatingAIMove = true
 
@@ -927,7 +1017,7 @@ class QuackleEngine {
             self.isAnimatingAIMove = false
             self.aiAnimTiles = []
             self.aiAnimPhase = 0
-            self.refreshState()
+            completion()
         }
     }
 
@@ -942,133 +1032,128 @@ class QuackleEngine {
         }
     }
 
-    private func refreshState() {
-        // INVARIANT: refreshState reads (and finalizeIfPlayedOut mutates) the C++ _game on
-        // the MainActor and must NOT run while `haveComputerPlay` is actively executing on
-        // bridgeQueue. This is guaranteed by call-site discipline, NOT by a `!bridgeQueueBusy`
-        // guard: bridgeQueueBusy can be (correctly) stale-true here — e.g. inside
-        // loadSavedGame, where withBridgeSync has already drained the queue (so _game is
-        // stable) but the AI task's continuation that clears the flag hasn't run yet because
-        // the MainActor is busy with the load. A `!bridgeQueueBusy` early-return would then
-        // wrongly SKIP the post-restore refresh/finalize. So: keep callers off the compute
-        // window (every destructive path calls cancelAIWork()+withBridgeSync first), and do
-        // not gate this on bridgeQueueBusy.
-        //
-        // Endgame safety net: if the current player has played out (empty rack + empty bag)
-        // but it wasn't detected at commit time, finalize the game now (with the play-out
-        // score adjustment) BEFORE we read game-over/scores below.
-        _ = bridge.finalizeIfPlayedOut()
+    // MARK: - Reading the position
 
-        let rows = Int(bridge.boardRows())
-        let cols = Int(bridge.boardCols())
-        var newBoard: [[SquareModel]] = []
-        for row in 0..<rows {
-            var rowData: [SquareModel] = []
-            for col in 0..<cols {
-                let letter = bridge.letter(atRow: Int32(row), col: Int32(col))
-                let isBlank = bridge.isBlank(atRow: Int32(row), col: Int32(col))
-                let isVacant = bridge.isVacant(atRow: Int32(row), col: Int32(col))
-                let lm = bridge.letterMultiplier(atRow: Int32(row), col: Int32(col))
-                let wm = bridge.wordMultiplier(atRow: Int32(row), col: Int32(col))
-
-                let bonus: BonusType
-                if wm == 3 { bonus = .tripleWord }
-                else if wm == 2 { bonus = .doubleWord }
-                else if lm == 3 { bonus = .tripleLetter }
-                else if lm == 2 { bonus = .doubleLetter }
-                else { bonus = .none }
-
-                rowData.append(SquareModel(
-                    letter: isVacant ? nil : letter,
-                    isBlank: isBlank,
-                    bonus: bonus
-                ))
-            }
-            newBoard.append(rowData)
-        }
-        board = newBoard
-
-        if gameMode == .multiplayer {
-            let numPlayers = Int(bridge.numberOfPlayers())
-            let over = bridge.isGameOver()
-            var newPlayers: [PlayerModel] = []
-            for i in 0..<numPlayers {
-                // At game over show the endgame-adjusted (deadwood) score, not raw.
-                let score = over ? Int(bridge.finalScore(forPlayerIndex: Int32(i)))
-                                 : Int(bridge.score(forPlayerIndex: Int32(i)))
-                newPlayers.append(PlayerModel(
-                    name: bridge.name(forPlayerIndex: Int32(i)),
-                    score: score
-                ))
-            }
-            players = newPlayers
-
-            currentPlayerName = bridge.currentPlayerName()
-            isHumanTurn = true  // both players are human
-            isGameOver = bridge.isGameOver()
-            tilesInBag = Int(bridge.tilesRemainingInBag())
-            turnNumber = Int(bridge.turnNumber())
-
-            isLocalPlayerTurn = Int(bridge.currentPlayerIndex()) == localPlayerIndex
-            let myIndex = Int32(localPlayerIndex)
-            let opponentIndex: Int32 = localPlayerIndex == 0 ? 1 : 0
-            let rackLetters = bridge.rack(forPlayerIndex: myIndex) as [String]
-            rack = rackLetters.map { letter in
-                TileModel(letter: letter, points: TileModel.tilePoints[letter] ?? 0, isBlank: letter == "?")
-            }
-            updateAvailableRack()
-            opponentTileCount = (bridge.rack(forPlayerIndex: opponentIndex) as [String]).count
-            // History is accumulated via appendLatestMoveToHistory() at each commit
-            // (both modes), not rebuilt here — the bridge only holds moves since the
-            // last restore.
-        } else {
-            // Determine humanFirst from the bridge (player 0's name)
-            humanFirst = (bridge.name(forPlayerIndex: 0) == "You")
-            let humanIndex: Int32 = humanFirst ? 0 : 1
-            let aiIndex: Int32 = humanFirst ? 1 : 0
-
-            let rackLetters = bridge.rack(forPlayerIndex: humanIndex) as [String]
-            rack = rackLetters.map { letter in
-                TileModel(letter: letter, points: TileModel.tilePoints[letter] ?? 0, isBlank: letter == "?")
-            }
-            updateAvailableRack()
-
-            let numPlayers = Int(bridge.numberOfPlayers())
-            let over = bridge.isGameOver()
-            var newPlayers: [PlayerModel] = []
-            for i in 0..<numPlayers {
-                // At game over show the endgame-adjusted (deadwood) score, not raw.
-                let score = over ? Int(bridge.finalScore(forPlayerIndex: Int32(i)))
-                                 : Int(bridge.score(forPlayerIndex: Int32(i)))
-                newPlayers.append(PlayerModel(
-                    name: bridge.name(forPlayerIndex: Int32(i)),
-                    score: score
-                ))
-            }
-            players = newPlayers
-
-            currentPlayerName = bridge.currentPlayerName()
-            isHumanTurn = bridge.isCurrentPlayerHuman()
-            isLocalPlayerTurn = isHumanTurn  // AI mode: local = human
-            isGameOver = bridge.isGameOver()
-            tilesInBag = Int(bridge.tilesRemainingInBag())
-            opponentTileCount = (bridge.rack(forPlayerIndex: aiIndex) as [String]).count
-            turnNumber = Int(bridge.turnNumber())
-
-            // Auto-save after each state change (AI mode only)
-            saveGameState()
-        }
-
-        // Archive the game to history the first time it's seen as over (both modes).
-        recordGameOverIfNeeded()
+    /// The position in the bridge, read in one go so that the board, the racks and the bag
+    /// belong together. The `board` on screen will not do for this: it lags behind while an
+    /// opponent's tiles are flying in.
+    private struct Position {
+        let names: [String]
+        let scores: [Int]
+        let racks: [[String]]
+        let board: [[SavedTile?]]
+        let bag: [String]
+        let currentPlayerIndex: Int
+        let turnNumber: Int
+        let scorelessTurns: Int
+        let isGameOver: Bool
     }
 
-    /// Record the finished game to the history archive exactly once. Uses the
-    /// endgame-adjusted scores already in `players` (refreshState reads finalScore when
-    /// over). For online, dedups across the user's devices by matchID; AI games get a UUID.
-    private func recordGameOverIfNeeded() {
-        guard isGameOver, players.count == 2, let store = historyStore else { return }
-        let isOnline = (gameMode == .multiplayer)
+    /// Nil if the bridge holds no game.
+    private func readPosition() -> Position? {
+        let players = 0..<Int32(bridge.numberOfPlayers())
+        guard players.count == 2 else { return nil }
+        let over = bridge.isGameOver()
+        return Position(
+            names: players.map { bridge.name(forPlayerIndex: $0) },
+            // Once the game is over, take the score with the bonus for unplayed tiles. The
+            // bridge can only work that out right after the last move, not after a restore.
+            scores: players.map { Int(over ? bridge.finalScore(forPlayerIndex: $0) : bridge.score(forPlayerIndex: $0)) },
+            racks: players.map { bridge.rack(forPlayerIndex: $0) as [String] },
+            board: (0..<bridge.boardRows()).map { row in
+                (0..<bridge.boardCols()).map { col in
+                    guard !bridge.isVacant(atRow: row, col: col) else { return nil }
+                    let letter = bridge.letter(atRow: row, col: col)
+                    // Never let a "." (the played-thru mark) through as a tile: restoring it
+                    // would corrupt the board.
+                    guard !letter.isEmpty, letter != "." else { return nil }
+                    return SavedTile(letter: letter, isBlank: bridge.isBlank(atRow: row, col: col))
+                }
+            },
+            bag: bridge.bagTiles() as [String],
+            currentPlayerIndex: Int(bridge.currentPlayerIndex()),
+            turnNumber: Int(bridge.turnNumber()),
+            scorelessTurns: Int(bridge.scorelessTurns()),
+            isGameOver: over
+        )
+    }
+
+    /// Bring everything that is kept about the game up to date with the bridge: the move list,
+    /// the saved AI game and, once the game is over, Game History.
+    @discardableResult
+    private func recordPosition() -> Position? {
+        appendLatestMoveToHistory()  // before saving, or the save would lack the last move
+        guard let position = readPosition() else { return nil }
+        save(position)
+        archiveIfOver(position)
+        return position
+    }
+
+    private func refreshState() {
+        // INVARIANT: refreshState reads the C++ _game on the MainActor and must NOT run while
+        // `haveComputerPlay` is actively executing on bridgeQueue. This is guaranteed by
+        // call-site discipline, NOT by a `!bridgeQueueBusy` guard: bridgeQueueBusy can be
+        // (correctly) stale-true here — e.g. inside loadSavedGame, where withBridgeSync has
+        // already drained the queue (so _game is stable) but the AI task's continuation that
+        // clears the flag hasn't run yet because the MainActor is busy with the load. A
+        // `!bridgeQueueBusy` early-return would then wrongly SKIP the post-restore refresh.
+        // So: keep callers off the compute window (every destructive path calls
+        // cancelAIWork()+withBridgeSync first), and do not gate this on bridgeQueueBusy.
+        guard let position = recordPosition() else { return }
+
+        board = position.board.enumerated().map { row, tiles in
+            tiles.enumerated().map { col, tile in
+                SquareModel(letter: tile?.letter, isBlank: tile?.isBlank ?? false, bonus: bonus(row: row, col: col))
+            }
+        }
+        players = zip(position.names, position.scores).map { PlayerModel(name: $0, score: $1) }
+        currentPlayerName = position.names[position.currentPlayerIndex]
+        isGameOver = position.isGameOver
+        tilesInBag = position.bag.count
+        turnNumber = position.turnNumber
+
+        humanFirst = position.names[0] == "You"  // means nothing in an online game
+        isLocalPlayerTurn = position.currentPlayerIndex == localIndex
+        isHumanTurn = gameMode == .multiplayer || isLocalPlayerTurn
+        opponentTileCount = position.racks[1 - localIndex].count
+        updateRack(to: position.racks[localIndex])
+
+        if gameMode == .ai, isGameOver {
+            let mine = position.scores[localIndex], theirs = position.scores[1 - localIndex]
+            gameResultMessage = mine > theirs ? "You won!" : mine < theirs ? "The AI won." : "Tie game."
+        }
+    }
+
+    private func bonus(row: Int, col: Int) -> BonusType {
+        switch (bridge.wordMultiplier(atRow: Int32(row), col: Int32(col)),
+                bridge.letterMultiplier(atRow: Int32(row), col: Int32(col))) {
+        case (3, _): return .tripleWord
+        case (2, _): return .doubleWord
+        case (_, 3): return .tripleLetter
+        case (_, 2): return .doubleLetter
+        default: return .none
+        }
+    }
+
+    /// Put these tiles on the rack. The ones that are already there stay where they are, so
+    /// the player's own order survives a move; new ones go to the end.
+    private func updateRack(to letters: [String]) {
+        var newLetters = letters
+        let kept = rack.filter { tile in
+            guard let i = newLetters.firstIndex(of: tile.letter) else { return false }
+            newLetters.remove(at: i)
+            return true
+        }
+        rack = kept + newLetters.map { letter in
+            TileModel(letter: letter, points: TileModel.tilePoints[letter] ?? 0, isBlank: letter == "?")
+        }
+        updateAvailableRack()
+    }
+
+    /// Add the finished game to Game History, once.
+    private func archiveIfOver(_ position: Position) {
+        guard position.isGameOver, let store = historyStore else { return }
+        let isOnline = loadedGame == .online
         // Online games dedup by the stable matchID — so the opponent ENDING the game still
         // archives it on this device the first time we see it over, while reloads and the
         // user's other devices don't duplicate it. AI games have no stable id, so a
@@ -1079,139 +1164,97 @@ class QuackleEngine {
             guard !hasRecordedGameOver else { return }
             hasRecordedGameOver = true
         }
-        let localIdx = isOnline ? localPlayerIndex : (humanFirst ? 0 : 1)
-        let oppIdx = localIdx == 0 ? 1 : 0
-        guard localIdx < players.count, oppIdx < players.count else { return }
-        let local = players[localIdx]
-        let opp = players[oppIdx]
-        let recordID = isOnline ? multiplayerMatchID : UUID().uuidString
+        let me = isOnline ? localPlayerIndex : (position.names[0] == "You" ? 0 : 1)
         let record = GameRecord(
-            id: recordID,
+            id: isOnline ? multiplayerMatchID : UUID().uuidString,
             date: Date(),
             isOnline: isOnline,
-            localName: local.name,
-            opponentName: opp.name,
-            localScore: local.score,
-            opponentScore: opp.score,
-            board: GameRecord.encodeBoard(board),
-            cols: board.first?.count ?? 0
+            localName: position.names[me],
+            opponentName: position.names[1 - me],
+            localScore: position.scores[me],
+            opponentScore: position.scores[1 - me],
+            board: GameRecord.encodeBoard(position.board),
+            cols: position.board.first?.count ?? 0
         )
         store.record(record)
-        print("[QuackleEngine] Archived finished game: \(local.name) \(local.score)–\(opp.score) \(opp.name) [\(record.result.rawValue)]")
+        print("[QuackleEngine] Archived finished game: \(record.localName) \(record.localScore)–\(record.opponentScore) \(record.opponentName) [\(record.result.rawValue)]")
     }
 
     // MARK: - Save/Restore
 
+    /// Save the AI game. Nothing happens during an online game: Game Center keeps that one.
     func saveGameState() {
-        guard isInitialized, !board.isEmpty else { return }
-        // Don't read _game while haveComputerPlay is mutating it on bridgeQueue. Only
-        // skip during the actual compute (bridgeQueueBusy) — NOT during the post-move
-        // animation phase, when _game is already stable (skipping then would drop the
-        // latest move from the save).
-        guard !bridgeQueueBusy else { return }
+        // haveComputerPlay is changing the position right now. The game was saved just before
+        // the AI started, and will be again as soon as it has moved.
+        guard !bridgeQueueBusy, let position = readPosition() else { return }
+        save(position)
+    }
 
-        let savedBoard: [[SavedTile?]] = board.map { row in
-            row.map { square in
-                // Never persist a non-letter cell. A "." (played-thru mark) must not be
-                // saved as a tile — restoring it would corrupt the board.
-                guard let letter = square.letter, !letter.isEmpty, letter != "." else { return nil }
-                return SavedTile(letter: letter, isBlank: square.isBlank)
-            }
-        }
-
-        var savedPlayers: [SavedPlayer] = []
-        let numPlayers = Int(bridge.numberOfPlayers())
-        let over = bridge.isGameOver()
-        for i in 0..<numPlayers {
-            let rackLetters = bridge.rack(forPlayerIndex: Int32(i)) as [String]
-            // Persist the endgame-adjusted score at game over (the staged deadwood bonus
-            // can't be reconstructed after a restore).
-            let score = over ? Int(bridge.finalScore(forPlayerIndex: Int32(i)))
-                             : Int(bridge.score(forPlayerIndex: Int32(i)))
-            savedPlayers.append(SavedPlayer(
-                name: bridge.name(forPlayerIndex: Int32(i)),
-                isHuman: bridge.name(forPlayerIndex: Int32(i)) != "AI",
-                score: score,
-                rack: rackLetters
-            ))
-        }
-
-        let savedBag = bridge.bagTiles() as [String]
-
+    private func save(_ position: Position) {
+        // Not `gameMode`: that is already .ai when an online game has just been left.
+        guard loadedGame == .ai else { return }
         let state = SavedGameState(
-            humanFirst: humanFirst,
-            skillLevel: skillLevel,
+            humanFirst: position.names[0] == "You",
+            skillLevel: gameSkillLevel,
             bingoKnowledge: bingoKnowledge,
-            board: savedBoard,
-            players: savedPlayers,
-            bag: savedBag,
-            isGameOver: isGameOver,
-            isHumanTurn: isHumanTurn,
-            scorelessTurns: Int(bridge.scorelessTurns()),
-            turnNumber: Int(bridge.turnNumber()),
+            board: position.board,
+            players: position.names.indices.map { i in
+                SavedPlayer(name: position.names[i], isHuman: position.names[i] == "You",
+                            score: position.scores[i], rack: position.racks[i])
+            },
+            bag: position.bag,
+            isGameOver: position.isGameOver,
+            isHumanTurn: position.names[position.currentPlayerIndex] == "You",
+            scorelessTurns: position.scorelessTurns,
+            turnNumber: position.turnNumber,
             moveHistory: moveHistory
         )
-
         if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: "savedGameState")
+            defaults.set(data, forKey: Self.savedGameKey)
         }
     }
 
+    private func savedGame() -> SavedGameState? {
+        defaults.data(forKey: Self.savedGameKey).flatMap { try? JSONDecoder().decode(SavedGameState.self, from: $0) }
+    }
+
+    /// The AI game that the start screen offers to continue, if there is one.
+    func unfinishedAIGame() -> SavedGameState? {
+        guard let game = savedGame(), game.isComplete, !game.isGameOver, game.players.count == 2 else { return nil }
+        return game
+    }
+
     func loadSavedGame() -> Bool {
-        guard let data = UserDefaults.standard.data(forKey: "savedGameState"),
-              let state = try? JSONDecoder().decode(SavedGameState.self, from: data) else {
-            return false
-        }
+        guard let state = savedGame() else { return false }
+
+        // Up to version 1.0 build 3 the settings were kept only in the saved game.
+        if defaults.object(forKey: Self.skillLevelKey) == nil { skillLevel = state.skillLevel }
+        if defaults.object(forKey: Self.bingoKnowledgeKey) == nil { bingoKnowledge = state.bingoKnowledge }
 
         // Tile-conservation guard: a valid English position ALWAYS has exactly 100 tiles
         // distributed across bag + board + racks. An older binary could persist a
         // split-brain save (e.g. a fresh 86-tile bag alongside a populated board and
         // played-thru "." cells). Such a save can never restore to a coherent board —
         // discard it and fall back to a new game rather than present a broken one.
-        let boardTileCount = state.board.reduce(0) { acc, row in
-            acc + row.reduce(0) { inner, tile in
-                guard let letter = tile?.letter, !letter.isEmpty, letter != "." else { return inner }
-                return inner + 1
-            }
-        }
-        let rackTileCount = state.players.reduce(0) { $0 + $1.rack.count }
-        let totalTiles = state.bag.count + boardTileCount + rackTileCount
-        if totalTiles != 100 {
-            print("[QuackleEngine] Saved game tile count \(totalTiles) != 100 (bag=\(state.bag.count) board=\(boardTileCount) racks=\(rackTileCount)) — discarding corrupt save")
-            UserDefaults.standard.removeObject(forKey: "savedGameState")
+        guard state.isComplete else {
+            print("[QuackleEngine] Saved game does not have 100 tiles — discarding corrupt save")
+            defaults.removeObject(forKey: Self.savedGameKey)
             return false
         }
 
-        cancelAIWork()
-        resetTransientInteractionState()
-        gameMode = .ai
-        showModeSelection = false
-        gameResultMessage = nil  // never show a stale multiplayer verdict on an AI game
-
-        // Restore skill level before computing meanLoss/stdDev
-        skillLevel = state.skillLevel
-        bingoKnowledge = state.bingoKnowledge
-
-        let boardLetters: [[String]] = state.board.map { row in
-            row.map { tile in tile?.letter ?? "" }
-        }
-        let boardBlanks: [[NSNumber]] = state.board.map { row in
-            row.map { tile in NSNumber(value: tile?.isBlank ?? false) }
-        }
-
-        let scores = state.players.map { NSNumber(value: $0.score) }
-        let racks = state.players.map { $0.rack }
+        prepareForGame(sameAsBefore: false)
+        gameSkillLevel = state.skillLevel
 
         withBridgeSync {
             self.bridge.restoreGame(
                 withHumanName: "You",
                 humanFirst: state.humanFirst,
-                aiMeanLoss: self.skillMeanLoss,
-                aiStdDev: self.skillStdDev,
-                boardLetters: boardLetters,
-                boardBlanks: boardBlanks,
-                playerScores: scores,
-                playerRacks: racks,
+                aiMeanLoss: Self.meanLoss(atSkill: state.skillLevel),
+                aiStdDev: Self.stdDev(atSkill: state.skillLevel),
+                boardLetters: Self.letters(of: state.board),
+                boardBlanks: Self.blanks(of: state.board),
+                playerScores: state.players.map { NSNumber(value: $0.score) },
+                playerRacks: state.players.map { $0.rack },
                 bagTiles: state.bag,
                 currentPlayerIsHuman: state.isHumanTurn,
                 scorelessTurns: Int32(state.scorelessTurns),
@@ -1222,50 +1265,66 @@ class QuackleEngine {
 
         // The bridge fails closed (deletes the half-built game) if the restore threw.
         // Detect that and discard the corrupt save rather than presenting a broken board.
-        guard Int(bridge.numberOfPlayers()) > 0 else {
+        guard bridge.numberOfPlayers() == 2 else {
             print("[QuackleEngine] Restore produced no game — discarding corrupt saved game")
-            UserDefaults.standard.removeObject(forKey: "savedGameState")
+            loadedGame = .none
+            defaults.removeObject(forKey: Self.savedGameKey)
             return false
         }
 
-        humanFirst = state.humanFirst
+        loadedGame = .ai
+        gameMode = .ai
+        showModeSelection = false
         moveHistory = state.moveHistory
-        consecutiveScorelessTurns = state.scorelessTurns
-        tentativePlacements = []
-        errorMessage = nil
         // Reloading an already-finished game must NOT re-archive it; a still-live game
         // will archive when it actually ends.
         hasRecordedGameOver = state.isGameOver
         refreshState()
-
-        // C++ gameOver is now set via the restore param above; keep the Swift flag in sync.
-        if state.isGameOver {
-            isGameOver = true
-        }
-
-        // If it's the AI's turn, trigger AI play
-        if !isHumanTurn && !isGameOver {
-            let gen = aiGeneration
-            Task {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                guard gen == self.aiGeneration else { return }  // a newer game started
-                self.triggerAIIfNeeded()
-            }
-        }
+        triggerAISoon()
 
         print("[QuackleEngine] Restored saved game")
         return true
     }
 
+    private static func letters(of board: [[SavedTile?]]) -> [[String]] {
+        board.map { row in row.map { $0?.letter ?? "" } }
+    }
+
+    private static func blanks(of board: [[SavedTile?]]) -> [[NSNumber]] {
+        board.map { row in row.map { NSNumber(value: $0?.isBlank ?? false) } }
+    }
+
     // MARK: - Game Switching
 
+    /// Go to the AI game: the one still in the bridge, or else the saved one, or a new one.
     func switchToAIGame() {
-        if !loadSavedGame() {
-            // No saved AI game — start fresh but preserve multiplayer callback
-            let callback = onMultiplayerMoveCommitted
+        if loadedGame == .ai {
+            gameMode = .ai
+            showModeSelection = false
+        } else if !loadSavedGame() {
             startNewGame()
-            onMultiplayerMoveCommitted = callback
         }
+    }
+
+    /// Leave online play for the start screen. The online game stays in the bridge until
+    /// another game is loaded, which is why `loadedGame` does not change here.
+    func leaveOnlineGame() {
+        prepareForGame(sameAsBefore: true)
+        gameMode = .ai
+        isGameOver = false
+        showModeSelection = true
+    }
+
+    /// Clear the board while an online game waits for its first position to arrive.
+    func showWaitingForOnlineGame() {
+        prepareForGame(sameAsBefore: false)
+        loadedGame = .none
+        gameMode = .multiplayer
+        showModeSelection = false
+        isGameOver = false
+        board = []
+        players = []
+        moveHistory = []
     }
 
     // MARK: - Multiplayer
@@ -1280,24 +1339,20 @@ class QuackleEngine {
     ) {
         // Switching from an AI game (possibly mid-AI-think) — invalidate AI work and
         // serialize the destructive bridge call behind any in-flight compute.
-        cancelAIWork()
-        resetTransientInteractionState()
+        prepareForGame(sameAsBefore: false)
         withBridgeSync { self.bridge.startNewTwoHumanGame(withPlayer1: player1Name, player2: player2Name) }
+        guard bridge.numberOfPlayers() == 2 else {
+            showBridgeFailure("Could not start a new game.")
+            return
+        }
+        loadedGame = .online
         gameMode = .multiplayer
         showModeSelection = false
         self.localPlayerIndex = localPlayerIndex
         multiplayerMatchID = matchID
         multiplayerPlayer1ID = player1GameCenterID
         multiplayerPlayer2ID = player2GameCenterID
-        tentativePlacements = []
         moveHistory = []
-        errorMessage = nil
-        gameResultMessage = nil
-        consecutiveScorelessTurns = 0
-        isAnimatingAIMove = false
-        aiAnimTiles = []
-        aiAnimPhase = 0
-        hasRecordedGameOver = false  // fresh online game
         refreshState()
     }
 
@@ -1314,14 +1369,8 @@ class QuackleEngine {
         guard state.board.count == 15, state.board.allSatisfy({ $0.count == 15 }) else { return false }
         guard state.playerScores.count == 2, state.playerRacks.count == 2 else { return false }
         guard state.currentPlayerIndex == 0 || state.currentPlayerIndex == 1 else { return false }
-        let boardTiles = state.board.reduce(0) { acc, row in
-            acc + row.reduce(0) { inner, tile in
-                guard let letter = tile?.letter, !letter.isEmpty, letter != "." else { return inner }
-                return inner + 1
-            }
-        }
         let rackTiles = state.playerRacks.reduce(0) { $0 + $1.count }
-        return state.bag.count + boardTiles + rackTiles == 100
+        return state.bag.count + SavedTile.count(on: state.board) + rackTiles == 100
     }
 
     func loadMultiplayerState(_ state: MultiplayerGameState, localPlayerIndex: Int, matchID: String) {
@@ -1331,19 +1380,19 @@ class QuackleEngine {
         // the current game is still intact — rather than only detecting the damage afterward.
         guard Self.isStructurallyValidMultiplayerState(state) else {
             print("[QuackleEngine] Rejected structurally invalid multiplayer state for match \(matchID) — keeping current game")
-            errorMessage = "Failed to load game state"
+            showError("Failed to load game state")
             return
         }
+        let isSameVisibleMatch = gameMode == .multiplayer && loadedGame == .online
+            && multiplayerMatchID == matchID && !board.isEmpty
         // Switching from an AI game (possibly mid-AI-think) — invalidate AI work so the
-        // destructive restore below can't race an in-flight haveComputerPlay.
-        cancelAIWork()
-        // A reload (opponent move / cross-device sync) must not leave orphaned exchange/
-        // drag/blank-picker UI pointing at now-stale tiles.
-        resetTransientInteractionState()
+        // destructive restore below can't race an in-flight haveComputerPlay. A reload
+        // (opponent move / cross-device sync) must also not leave orphaned exchange/drag/
+        // blank-picker UI pointing at now-stale tiles.
+        prepareForGame(sameAsBefore: isSameVisibleMatch)
         // Detect newly placed tiles by comparing incoming board with current board
         var newTiles: [AIAnimTile] = []
         let isOpponentMove = state.currentPlayerIndex == localPlayerIndex  // it's now our turn = opponent just moved
-        let isSameVisibleMatch = gameMode == .multiplayer && multiplayerMatchID == matchID && !board.isEmpty
         if isOpponentMove && isSameVisibleMatch {
             var tileIndex = 0
             for row in 0..<state.board.count {
@@ -1367,24 +1416,14 @@ class QuackleEngine {
             }
         }
 
-        let boardLetters: [[String]] = state.board.map { row in
-            row.map { tile in tile?.letter ?? "" }
-        }
-        let boardBlanks: [[NSNumber]] = state.board.map { row in
-            row.map { tile in NSNumber(value: tile?.isBlank ?? false) }
-        }
-
-        let scores = state.playerScores.map { NSNumber(value: $0) }
-        let racks = state.playerRacks
-
         withBridgeSync {
             self.bridge.restoreTwoHumanGame(
                 withPlayer1: state.player1DisplayName,
                 player2: state.player2DisplayName,
-                boardLetters: boardLetters,
-                boardBlanks: boardBlanks,
-                playerScores: scores,
-                playerRacks: racks,
+                boardLetters: Self.letters(of: state.board),
+                boardBlanks: Self.blanks(of: state.board),
+                playerScores: state.playerScores.map { NSNumber(value: $0) },
+                playerRacks: state.playerRacks,
                 bagTiles: state.bag,
                 currentPlayerIndex: Int32(state.currentPlayerIndex),
                 currentTurnNumber: Int32(state.turnNumber),
@@ -1397,12 +1436,13 @@ class QuackleEngine {
         // The preflight above already rejected structurally bad data while the old game was
         // intact; this catches a restore that passed preflight but still failed in the bridge,
         // so we surface an error instead of entering multiplayer mode over a nil game.
-        guard Int(bridge.numberOfPlayers()) == 2 else {
+        guard bridge.numberOfPlayers() == 2 else {
             print("[QuackleEngine] restoreTwoHumanGame produced no game for match \(matchID) — aborting load")
-            errorMessage = "Failed to load game state"
+            showBridgeFailure("Failed to load game state")
             return
         }
 
+        loadedGame = .online
         gameMode = .multiplayer
         showModeSelection = false
         self.localPlayerIndex = localPlayerIndex
@@ -1410,88 +1450,28 @@ class QuackleEngine {
         multiplayerPlayer1ID = state.player1GameCenterID
         multiplayerPlayer2ID = state.player2GameCenterID
         moveHistory = state.moveHistory
-        consecutiveScorelessTurns = state.consecutiveScorelessTurns
-        tentativePlacements = []
-        errorMessage = nil
-        if !state.isGameOver { gameResultMessage = nil }
-
-        if !newTiles.isEmpty {
-            // Animate opponent's tiles: show board without the new tiles, then animate them in
-            aiAnimTiles = newTiles
-            aiAnimPhase = 0
-            isAnimatingAIMove = true
-            // Refresh state but we'll overlay the animation
-            refreshState()
-
-            animationTask?.cancel()
-            animationTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.4)) {
-                    self.aiAnimPhase = 1  // flip face-up
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.5)) {
-                    self.aiAnimPhase = 2  // fly to board
-                }
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                guard !Task.isCancelled else { return }
-                self.isAnimatingAIMove = false
-                self.aiAnimTiles = []
-                self.aiAnimPhase = 0
-            }
-        } else {
-            isAnimatingAIMove = false
-            refreshState()
-        }
-
-        if state.isGameOver {
-            isGameOver = true
-        }
+        refreshState()
+        // Show the opponent's tiles flying in. BoardView leaves their squares empty meanwhile.
+        if !newTiles.isEmpty { animateMove(newTiles) }
     }
 
-    func exportMultiplayerState() -> MultiplayerGameState {
-        let savedBoard: [[SavedTile?]] = board.map { row in
-            row.map { square in
-                // Never persist a non-letter cell. A "." (played-thru mark) must not be
-                // saved as a tile — restoring it would corrupt the board.
-                guard let letter = square.letter, !letter.isEmpty, letter != "." else { return nil }
-                return SavedTile(letter: letter, isBlank: square.isBlank)
-            }
-        }
-
-        let numPlayers = Int(bridge.numberOfPlayers())
-        let over = bridge.isGameOver()
-        var scores: [Int] = []
-        var racks: [[String]] = []
-        for i in 0..<numPlayers {
-            // At game over capture the endgame-adjusted (deadwood) score NOW, while the
-            // bonus move is still staged — it can't be reconstructed after a restore.
-            // This is also what the won/lost/tie decision reads downstream.
-            let score = over ? Int(bridge.finalScore(forPlayerIndex: Int32(i)))
-                             : Int(bridge.score(forPlayerIndex: Int32(i)))
-            scores.append(score)
-            racks.append(bridge.rack(forPlayerIndex: Int32(i)) as [String])
-        }
-
-        let bag = bridge.bagTiles() as [String]
-        let currentIdx = Int(bridge.currentPlayerIndex())
-
+    /// The online game as it is sent to Game Center. Nil if the bridge holds no online game.
+    func exportMultiplayerState() -> MultiplayerGameState? {
+        guard loadedGame == .online, let position = readPosition() else { return nil }
         return MultiplayerGameState(
             player1GameCenterID: multiplayerPlayer1ID,
             player2GameCenterID: multiplayerPlayer2ID,
-            player1DisplayName: bridge.name(forPlayerIndex: 0),
-            player2DisplayName: bridge.name(forPlayerIndex: 1),
-            board: savedBoard,
-            playerScores: scores,
-            playerRacks: racks,
-            bag: bag,
-            currentPlayerIndex: currentIdx,
-            turnNumber: Int(bridge.turnNumber()),
+            player1DisplayName: position.names[0],
+            player2DisplayName: position.names[1],
+            board: position.board,
+            playerScores: position.scores,
+            playerRacks: position.racks,
+            bag: position.bag,
+            currentPlayerIndex: position.currentPlayerIndex,
+            turnNumber: position.turnNumber,
             moveHistory: moveHistory,
-            isGameOver: isGameOver,
-            consecutiveScorelessTurns: consecutiveScorelessTurns
+            isGameOver: position.isGameOver,
+            consecutiveScorelessTurns: position.scorelessTurns
         )
     }
 }

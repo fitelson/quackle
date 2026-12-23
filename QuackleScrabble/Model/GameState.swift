@@ -61,6 +61,15 @@ struct MoveHistoryEntry: Identifiable, Codable {
 struct SavedTile: Codable {
     let letter: String
     let isBlank: Bool
+
+    /// Number of tiles on a saved board. "." stands for a square that a move plays through;
+    /// it is never a tile, though saves made by old versions can contain it.
+    static func count(on board: [[SavedTile?]]) -> Int {
+        board.joined().filter { tile in
+            guard let letter = tile?.letter else { return false }
+            return !letter.isEmpty && letter != "."
+        }.count
+    }
 }
 
 struct SavedPlayer: Codable {
@@ -73,6 +82,8 @@ struct SavedPlayer: Codable {
 struct SavedGameState: Codable {
     let version: Int
     let humanFirst: Bool
+    /// How strong the AI is in THIS game. The slider's own value, for the next new game, is a
+    /// separate setting (QuackleEngine.skillLevel).
     let skillLevel: Double
     /// Fraction (0–1) of bingo words the AI knows — independent of skillLevel.
     /// Defaults to 0.10 for saves from before the two-slider split.
@@ -109,12 +120,18 @@ struct SavedGameState: Codable {
         self.moveHistory = moveHistory
     }
 
+    /// Every position has all 100 tiles in the bag, on the board and on the racks. A save that
+    /// does not was damaged (old versions could write one) and cannot be played on.
+    var isComplete: Bool {
+        bag.count + SavedTile.count(on: board) + players.reduce(0) { $0 + $1.rack.count } == 100
+    }
+
     enum CodingKeys: String, CodingKey {
         case version, humanFirst, skillLevel, bingoKnowledge, board, players, bag, isGameOver, isHumanTurn, scorelessTurns, turnNumber, moveHistory
     }
 
-    // Custom decoder: tolerate older saves that lack newer fields (decodeIfPresent +
-    // defaults) so a schema addition never silently discards an in-progress AI game.
+    // Custom decoder: fields added since the first version are optional with a default, so
+    // that an older save still loads. Do the same for any field added from now on.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
@@ -152,11 +169,22 @@ struct GameRecord: Codable, Identifiable {
     /// that letter. `cols` is the row width for decoding.
     let board: String
     let cols: Int
+    /// How the game came out when the scores do not say: it was forfeited, or Game Center
+    /// closed it. Nil for a game that was played to the end.
+    var outcome: Result? = nil
+    /// True if one of the players gave the game up. (`outcome` says who.)
+    var forfeited: Bool? = nil
 
     var result: Result {
+        if let outcome { return outcome }
         if localScore > opponentScore { return .won }
         if localScore < opponentScore { return .lost }
         return .tied
+    }
+
+    /// The result as shown in Game History, e.g. "Won" or "Lost (forfeit)".
+    var resultLabel: String {
+        forfeited == true ? "\(result.rawValue) (forfeit)" : result.rawValue
     }
 
     /// Decode the compact board into a grid; nil = empty cell.
@@ -176,13 +204,13 @@ struct GameRecord: Codable, Identifiable {
         return grid
     }
 
-    /// Compact-encode the engine's board model. Empty/"." cells → '.'; blanks → lowercase.
-    static func encodeBoard(_ board: [[SquareModel]]) -> String {
+    /// Compact-encode a board. Empty/"." cells → '.'; blanks → lowercase.
+    static func encodeBoard(_ board: [[SavedTile?]]) -> String {
         var s = ""
         for row in board {
-            for sq in row {
-                if let l = sq.letter, !l.isEmpty, l != "." {
-                    s += sq.isBlank ? l.lowercased() : l.uppercased()
+            for tile in row {
+                if let tile, !tile.letter.isEmpty, tile.letter != "." {
+                    s += tile.isBlank ? tile.letter.lowercased() : tile.letter.uppercased()
                 } else {
                     s += "."
                 }
@@ -253,9 +281,9 @@ final class GameHistoryStore {
     /// devices — writes only this game's key, never a shared array.
     func record(_ g: GameRecord) {
         guard let data = try? JSONEncoder().encode(g) else { return }
-        // Never resurrect a deliberately-deleted game. A tombstone is cleared ONLY by an
-        // explicit undelete — not implicitly here — so no call path (a finished online match
-        // re-seen as over, a cross-device re-sync) can re-archive a record the user removed.
+        // Never resurrect a deliberately-deleted game. A tombstone is never cleared, so no call
+        // path (a finished online match re-seen as over, a cross-device re-sync) can re-archive a
+        // record the user removed.
         guard kvStore.string(forKey: Self.delPrefix + g.id) == nil else { return }
         kvStore.setData(data, forKey: Self.recPrefix + g.id)
         kvStore.synchronize()
@@ -272,6 +300,14 @@ final class GameHistoryStore {
     func delete(_ g: GameRecord) {
         kvStore.setString("1", forKey: Self.delPrefix + g.id)  // tombstone so it can't re-sync back
         kvStore.removeObject(forKey: Self.recPrefix + g.id)
+        kvStore.synchronize()
+        reload()
+    }
+
+    /// Take a game out again because it turns out not to be over yet. This leaves no tombstone:
+    /// the game will be recorded when it does end.
+    func retract(_ id: String) {
+        kvStore.removeObject(forKey: Self.recPrefix + id)
         kvStore.synchronize()
         reload()
     }

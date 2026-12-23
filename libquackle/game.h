@@ -16,6 +16,12 @@
  *  along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ *  Modified for the QuackleScrabble app:
+ *  2026-03-24: setTurnNumber() is public.
+ *  2026-05-30: added setScorelessTurnsInARow() and setGameOver().
+ */
+
 #ifndef QUACKLE_GAME_H
 #define QUACKLE_GAME_H
 

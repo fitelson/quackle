@@ -11,9 +11,9 @@
 
 #include "datamanager.h"
 #include "game.h"
+#include "gameparameters.h"
 #include "player.h"
 #include "computerplayer.h"
-#include "computerplayercollection.h"
 #include "boardparameters.h"
 #include "alphabetparameters.h"
 #include "lexiconparameters.h"
@@ -38,6 +38,28 @@ static NSString *uvToNS(const UVString &s) {
 static std::string nsToStd(NSString *s) {
     const char *c = s.UTF8String;
     return c ? std::string(c) : std::string();
+}
+
+// The tiles of a saved bag or rack: "A" to "Z", and "?" for a blank. Quackle's own checks are
+// assertions, which would end the app, so refuse anything else here.
+static LongLetterString decodeTiles(NSArray<NSString *> *tiles) {
+    LongLetterString result;
+    for (NSString *tile in tiles) {
+        std::string name = nsToStd(tile);
+        LetterString letter;
+        if (name.length() == 1) letter = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(name));
+        if (letter.length() != 1 || !(letter[0] == QUACKLE_BLANK_MARK || QUACKLE_ALPHABET_PARAMETERS->isPlainLetter(letter[0])))
+            throw std::invalid_argument("not a tile: " + name);
+        result += letter[0];
+    }
+    return result;
+}
+
+static Rack decodeRack(NSArray<NSString *> *tiles) {
+    if ((int)tiles.count > QUACKLE_PARAMETERS->rackSize()) throw std::invalid_argument("too many tiles on a rack");
+    LetterString letters;
+    for (char letter : decodeTiles(tiles)) letters += (Letter)letter;
+    return Rack(letters);
 }
 
 // --- AI bingo vocabulary (draw-probability model, per word length) ---
@@ -75,7 +97,8 @@ static const double kBingoQuantile[16][21] = {
 };
 
 // lnDrawCount at the p-th percentile for words of the given length; linear interp over the
-// 5%-spaced grid. Length clamped to the 7..15 bingo range.
+// 5%-spaced grid. Length clamped to the 7..15 bingo range. (The slider moves in steps of 5%,
+// so it always hits the grid. Between the last two points the interpolation is far off.)
 static double bingoLnQuantile(int len, double p) {
     if (len < 7) len = 7; else if (len > 15) len = 15;
     const double *q = kBingoQuantile[len];
@@ -120,6 +143,30 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     return word;
 }
 
+// How a move is written in the history and in Top Moves. Letters that were already on the
+// board are in brackets, as in "8F (HOUSE)S"; blanks are lower case. `board` is the board
+// the move was played on, before the move. Never names exchanged tiles: the history of an
+// online game travels to the opponent's device.
+static NSString *describeMove(const Move &m, const Board &board) {
+    switch (m.action) {
+        case Move::Place:
+            return uvToNS(m.positionString() + MARK_UV(" ")
+                          + QUACKLE_ALPHABET_PARAMETERS->userVisible(board.prettyTilesOfMove(m)));
+        case Move::Exchange:
+        case Move::BlindExchange: {
+            int n = (int)m.tiles().length();
+            return [NSString stringWithFormat:@"Exchanged %d tile%@", n, (n == 1 ? @"" : @"s")];
+        }
+        case Move::Pass:
+            return @"Pass";
+        case Move::UnusedTilesBonus:
+            return uvToNS(MARK_UV("Unplayed tiles (")
+                          + QUACKLE_ALPHABET_PARAMETERS->userVisible(m.tiles()) + MARK_UV(")"));
+        default:
+            return uvToNS(m.toString());
+    }
+}
+
 @implementation QBTileInfo
 @end
 
@@ -132,6 +179,10 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 @interface QuackleBridge () {
     Quackle::DataManager _dataManager;
     Quackle::Game *_game;
+    // The AI of the current game, or nullptr in a game between two people. Neither Game nor
+    // Player deletes the computer player it points to, so the bridge does (discardGame).
+    // Each one runs two worker threads, so forgetting it would leak those too.
+    Quackle::NormalPlayer *_computerPlayer;
     BOOL _initialized;
 }
 @end
@@ -151,25 +202,27 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     self = [super init];
     if (self) {
         _game = nullptr;
+        _computerPlayer = nullptr;
         _initialized = NO;
     }
     return self;
 }
 
-- (BOOL)initializeWithDataPath:(NSString *)dataPath lexicon:(NSString *)lexicon {
-    if (_initialized) return YES;
-    [self initStage1SetupWithDataPath:dataPath];
-    if (![self initStage2LoadDawg:lexicon]) return NO;
-    [self initStage3LoadGaddag:lexicon];
-    [self initStage4LoadStrategy:lexicon];
-    [self initStageFinalize];
-    return YES;
+// Deletes the current game, then the computer player it points to.
+- (void)discardGame {
+    delete _game;
+    _game = nullptr;
+    delete _computerPlayer;
+    _computerPlayer = nullptr;
 }
 
 - (void)initStage1SetupWithDataPath:(NSString *)dataPath {
+    if (_initialized) return;
     std::string dataDir = nsToStd(dataPath);
-    _dataManager.setComputerPlayers(ComputerPlayerCollection::fullCollection());
-    _dataManager.setBackupLexicon("csw19");
+    // Where to look for a data file that the lexicon's own folder does not have. The leave
+    // values ("superleaves") come from strategy/csw; the tile values, tile pairs and
+    // opening-placement tables exist only in strategy/default_english.
+    _dataManager.setBackupLexicon("default_english");
     _dataManager.setAppDataDirectory(dataDir);
     // DataManager takes ownership of these heap-allocated objects and deletes them in its destructor
     _dataManager.setAlphabetParameters(new EnglishAlphabetParameters);
@@ -177,6 +230,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 }
 
 - (BOOL)initStage2LoadDawg:(NSString *)lexicon {
+    if (_initialized) return YES;
     std::string lexName = nsToStd(lexicon);
     std::string dawgFile = LexiconParameters::findDictionaryFile(lexName + ".dawg");
     if (dawgFile.empty()) {
@@ -184,10 +238,11 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
         return NO;
     }
     _dataManager.lexiconParameters()->loadDawg(dawgFile);
-    return YES;
+    return _dataManager.lexiconParameters()->hasDawg();
 }
 
 - (BOOL)initStage3LoadGaddag:(NSString *)lexicon {
+    if (_initialized) return _dataManager.lexiconParameters()->hasGaddag();
     std::string lexName = nsToStd(lexicon);
     std::string gaddagFile = LexiconParameters::findDictionaryFile(lexName + ".gaddag");
     if (!gaddagFile.empty()) {
@@ -198,9 +253,18 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     return NO;
 }
 
-- (void)initStage4LoadStrategy:(NSString *)lexicon {
-    std::string lexName = nsToStd(lexicon);
-    _dataManager.strategyParameters()->initialize(lexName);
+- (BOOL)initStage4LoadStrategy:(NSString *)lexicon {
+    StrategyParameters *strategy = _dataManager.strategyParameters();
+    if (!_initialized) strategy->initialize(nsToStd(lexicon));
+
+    // Quackle only reports a missing table on stderr, and then plays on without it. (It also
+    // complains there about "bogowin", a table for win percentages that this app never uses.)
+    BOOL complete = YES;
+    if (!strategy->hasSuperleaves()) { NSLog(@"QuackleBridge: strategy table missing: superleaves"); complete = NO; }
+    if (!strategy->hasWorths())      { NSLog(@"QuackleBridge: strategy table missing: worths"); complete = NO; }
+    if (!strategy->hasSyn2())        { NSLog(@"QuackleBridge: strategy table missing: syn2"); complete = NO; }
+    if (!strategy->hasVcPlace())     { NSLog(@"QuackleBridge: strategy table missing: vcplace"); complete = NO; }
+    return complete;
 }
 
 - (void)initStageFinalize {
@@ -212,7 +276,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
                        aiMeanLoss:(double)meanLoss
                          aiStdDev:(double)stdDev {
     try {
-        delete _game;  // safe if nullptr; frees previous Game and its owned Players/ComputerPlayers
+        [self discardGame];
         _game = new Game;
 
         PlayerList players;
@@ -222,9 +286,8 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 
         Player human(MARK_UV(nsToStd(name)), Player::HumanPlayerType, humanFirst ? 0 : 1);
         Player computer(MARK_UV("AI"), Player::ComputerPlayerType, humanFirst ? 1 : 0);
-        // Player takes ownership of ComputerPlayer; deleted when Game is destroyed
-        NormalPlayer *ai = new NormalPlayer(meanLoss, stdDev, MARK_UV("Intermediate"));
-        computer.setComputerPlayer(ai);
+        _computerPlayer = new NormalPlayer(meanLoss, stdDev, MARK_UV("Intermediate"));
+        computer.setComputerPlayer(_computerPlayer);
 
         if (humanFirst) {
             players.push_back(human);
@@ -241,9 +304,11 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
         NSLog(@"QuackleBridge: New game started - %@ vs AI (NormalPlayer delta=%.1f sigma=%.1f) — %@ goes first",
               name, meanLoss, stdDev, humanFirst ? name : @"AI");
     } catch (const std::exception &e) {
-        NSLog(@"QuackleBridge: C++ exception in startNewGame: %s", e.what());
+        NSLog(@"QuackleBridge: C++ exception in startNewGame: %s — discarding partial game", e.what());
+        [self discardGame];
     } catch (...) {
-        NSLog(@"QuackleBridge: Unknown C++ exception in startNewGame");
+        NSLog(@"QuackleBridge: Unknown C++ exception in startNewGame — discarding partial game");
+        [self discardGame];
     }
 }
 
@@ -287,30 +352,11 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     return QUACKLE_BOARD_PARAMETERS->wordMultiplier(row, col);
 }
 
-#pragma mark - Current Player
-
-- (NSString *)currentPlayerName {
-    if (!_game || !_game->hasPositions()) return @"";
-    return uvToNS(_game->currentPosition().currentPlayer().name());
-}
+#pragma mark - Players
 
 - (BOOL)isCurrentPlayerHuman {
     if (!_game || !_game->hasPositions()) return YES;
     return _game->currentPosition().currentPlayer().type() == Player::HumanPlayerType;
-}
-
-- (NSArray<NSString *> *)currentPlayerRack {
-    if (!_game || !_game->hasPositions()) return @[];
-
-    const Rack &rack = _game->currentPosition().currentPlayer().rack();
-    LetterString tiles = rack.tiles();
-    NSMutableArray *result = [NSMutableArray array];
-    for (unsigned int i = 0; i < tiles.length(); ++i) {
-        Letter letter = tiles[i];
-        UVString str = QUACKLE_ALPHABET_PARAMETERS->userVisible(letter);
-        [result addObject:uvToNS(str)];
-    }
-    return result;
 }
 
 - (int)scoreForPlayerIndex:(int)index {
@@ -355,42 +401,9 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     return (int)_game->currentPosition().players().size();
 }
 
-- (int)tilesRemainingInBag {
-    if (!_game || !_game->hasPositions()) return 0;
-    return (int)_game->currentPosition().bag().size();
-}
-
 - (BOOL)isGameOver {
     if (!_game || !_game->hasPositions()) return NO;
     return _game->currentPosition().gameOver();
-}
-
-// Endgame safety net: a player whose turn it is but whose RACK IS EMPTY with an EMPTY BAG
-// has played out — the game is over. Quackle's incrementTurn normally detects play-out at
-// commit time, but a played-through final-tile move was observed to slip past it (human
-// plays last tile → game NOT marked over → opponent gets a spurious extra pass → board
-// stuck on the played-out player's turn with an empty rack). Detect that and finalize with
-// Quackle's own play-out adjustment (createUnusedTilesBonus = +2x the opponent's remaining
-// tiles, credited to the player who went out). Idempotent (no-op once gameOver); returns
-// YES if it just ended the game. Called from refreshState before reading game-over/scores.
-- (BOOL)finalizeIfPlayedOut {
-    if (!_game || !_game->hasPositions()) return NO;
-    try {
-        GamePosition &pos = _game->currentPosition();
-        if (pos.gameOver()) return NO;
-        if (!pos.bag().empty()) return NO;                    // tiles still drawable → not played out
-        if (!pos.currentPlayer().rack().empty()) return NO;   // current player still has tiles
-        pos.adjustScoresToFinishGame();                       // stage +2x opponent deadwood for the out-player
-        pos.setGameOver(true);
-        NSLog(@"QuackleBridge: finalized played-out game (current player rack empty, bag empty)");
-        return YES;
-    } catch (const std::exception &e) {
-        NSLog(@"QuackleBridge: C++ exception in finalizeIfPlayedOut: %s", e.what());
-        return NO;
-    } catch (...) {
-        NSLog(@"QuackleBridge: Unknown C++ exception in finalizeIfPlayedOut");
-        return NO;
-    }
 }
 
 - (int)turnNumber {
@@ -410,21 +423,18 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 
     try {
         _game->currentPosition().kibitz(count);
+        const Board &board = _game->currentPosition().board();
         const MoveList &moves = _game->currentPosition().moves();
 
         NSMutableArray *result = [NSMutableArray array];
         for (const auto &m : moves) {
             QBMoveInfo *info = [[QBMoveInfo alloc] init];
-            UVString desc = m.toString();
             if (m.action == Move::Exchange || m.action == Move::BlindExchange) {
-                // Replace leading "-" with "Exch: "
-                if (!desc.empty() && desc[0] == '-') {
-                    desc = MARK_UV("Exch: ") + desc.substr(1);
-                }
-            } else if (m.action == Move::Pass) {
-                desc = MARK_UV("Pass");
+                // These are the player's own tiles, so name them.
+                info.moveDescription = uvToNS(MARK_UV("Exch: ") + QUACKLE_ALPHABET_PARAMETERS->userVisible(m.tiles()));
+            } else {
+                info.moveDescription = describeMove(m, board);
             }
-            info.moveDescription = uvToNS(desc);
             info.score = m.effectiveScore();
             info.equity = m.equity;
             info.moveType = (int)m.action;
@@ -520,8 +530,14 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
     }
 }
 
+// If Quackle is given a move after the end of a game, it takes that as a sign that the game is
+// not over, and the bonus for the unplayed tiles is lost.
+- (BOOL)canCommit {
+    return _game && _game->hasPositions() && !_game->currentPosition().gameOver();
+}
+
 - (BOOL)commitMoveString:(NSString *)moveString {
-    if (!_game || !_game->hasPositions()) return NO;
+    if (![self canCommit]) return NO;
 
     std::string str = nsToStd(moveString);
     size_t spacePos = str.find(' ');
@@ -555,7 +571,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 }
 
 - (BOOL)commitPass {
-    if (!_game || !_game->hasPositions()) return NO;
+    if (![self canCommit]) return NO;
     try {
         _game->commitMove(Move::createPassMove());
         return YES;
@@ -568,16 +584,23 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 }
 
 - (BOOL)commitExchangeWithTiles:(NSString *)tiles {
-    if (!_game || !_game->hasPositions()) return NO;
+    if (![self canCommit]) return NO;
     try {
-        // Rules: cannot exchange unless at least a full rack (7) remains in the bag.
-        static const int kFullRack = 7;
-        if ((int)_game->currentPosition().bag().size() < kFullRack) {
-            NSLog(@"QuackleBridge: refusing exchange — fewer than a full rack in the bag");
+        LetterString encodedTiles = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(tiles)));
+        Move move = Move::createExchangeMove(encodedTiles, false);
+        // Exchanging nothing would use up the turn and count as a scoreless one.
+        if (move.usedTiles().empty()) {
+            NSLog(@"QuackleBridge: refusing exchange — no tiles chosen");
             return NO;
         }
-        LetterString encodedTiles = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(tiles)));
-        _game->commitMove(Move::createExchangeMove(encodedTiles, false));
+        // Refuses tiles that are not on the rack, and any exchange with fewer than 7 tiles
+        // left in the bag.
+        int validity = _game->currentPosition().validateMove(move);
+        if (validity != 0) {
+            NSLog(@"QuackleBridge: refusing exchange — validity=%d", validity);
+            return NO;
+        }
+        _game->commitMove(move);
         return YES;
     } catch (const std::exception &e) {
         NSLog(@"QuackleBridge: C++ exception in commitExchangeWithTiles: %s", e.what());
@@ -603,9 +626,10 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
         ComputerPlayer *cp = _game->computerPlayer(_game->currentPosition().currentPlayer().id());
         if (!cp) return nil;
 
-        // Generate candidate moves
+        // Generate candidate moves, best first
+        static const size_t kCandidates = 100;
         cp->setPosition(_game->currentPosition());
-        MoveList moves = cp->moves(100);
+        const MoveList moves = cp->moves((int)kCandidates);
 
         if (moves.empty()) return nil;
 
@@ -622,10 +646,9 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
             return laid == 7;
         };
 
-        // Hide bingos the AI "doesn't know". Familiarity tracks each bingo's
-        // draw-probability (bingoDrawLogCount): common-letter racks are known first,
-        // rare-tile racks last. Deterministic per rack and nested in the slider value
-        // (raising it only adds words), so the AI's vocabulary is stable across turns.
+        // Hide bingos the AI "doesn't know". It knows the words whose letters are the likeliest
+        // to be drawn (drawLogCount). The answer for a word is always the same, and a higher
+        // setting only adds words.
         const Board &board = _game->currentPosition().board();
         auto knownBingo = [&board](const Move &m, double knowledge) -> bool {
             double clamped = std::max(0.0, std::min(1.0, knowledge));
@@ -638,31 +661,38 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
             return drawLogCount(word) >= bingoLnQuantile((int)word.length(), 1.0 - clamped);
         };
 
-        std::vector<size_t> pool;
-        for (size_t i = 0; i < moves.size(); ++i) {
-            if (!isBingoMove(moves[i]) || knownBingo(moves[i], bingoKnowledge)) {
-                pool.push_back(i);
+        // The moves the AI chooses from: the best ones that it knows.
+        auto knownMoves = [&](const MoveList &candidates) -> MoveList {
+            MoveList known;
+            for (const Move &m : candidates) {
+                if (isBingoMove(m) && !knownBingo(m, bingoKnowledge)) continue;
+                known.push_back(m);
+                if (known.size() == kCandidates) break;
             }
-        }
+            return known;
+        };
+        MoveList pool = knownMoves(moves);
         if (pool.empty()) {
-            for (size_t i = 0; i < moves.size(); ++i) {
-                pool.push_back(i);
-            }
+            // A rich rack (two blanks, say) can fill the whole list with bingos the AI does
+            // not know. Go through every legal move before letting it play one of them.
+            static const int kEveryMove = 1000000;
+            pool = knownMoves(cp->moves(kEveryMove));
         }
+        if (pool.empty()) pool = moves;
 
         // Apply Gaussian selection over the chosen pool (NormalPlayer only).
-        Move chosenMove = moves[pool.front()];
+        Move chosenMove = pool.front();
         NormalPlayer *np = dynamic_cast<NormalPlayer *>(cp);
         if (np && pool.size() > 1) {
-            double bestEquity = moves[pool.front()].equity;
-            double medianEquity = moves[pool[pool.size() / 2]].equity;
+            double bestEquity = pool.front().equity;
+            double medianEquity = pool[pool.size() / 2].equity;
             double targetEquity = std::max(bestEquity - np->meanLoss(), medianEquity);
             double sd = np->stdDev();
 
             std::vector<double> weights;
             double sumWeights = 0.0;
-            for (size_t idx : pool) {
-                double diff = moves[idx].equity - targetEquity;
+            for (const Move &m : pool) {
+                double diff = m.equity - targetEquity;
                 double w = std::exp(-0.5 * (diff * diff) / (sd * sd));
                 weights.push_back(w);
                 sumWeights += w;
@@ -675,7 +705,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
                 for (size_t i = 0; i < pool.size(); ++i) {
                     cumulative += weights[i];
                     if (r <= cumulative) {
-                        chosenMove = moves[pool[i]];
+                        chosenMove = pool[i];
                         break;
                     }
                 }
@@ -705,10 +735,11 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
             }
         }
 
+        NSString *description = describeMove(chosenMove, board);  // before the move changes the board
         _game->commitMove(chosenMove);
 
         QBMoveInfo *info = [[QBMoveInfo alloc] init];
-        info.moveDescription = uvToNS(chosenMove.toString());
+        info.moveDescription = description;
         info.score = chosenMove.effectiveScore();
         info.equity = chosenMove.equity;
         info.moveType = (int)chosenMove.action;
@@ -725,23 +756,12 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 
 #pragma mark - History
 
-- (int)historySize {
-    if (!_game || !_game->hasPositions()) return 0;
-    return (int)_game->history().size();
-}
-
 - (NSArray<QBHistoryEntry *> *)moveHistory {
     if (!_game || !_game->hasPositions()) return @[];
 
     try {
         NSMutableArray *result = [NSMutableArray array];
         const PlayerList &players = _game->history().players();
-
-        // Track running totals per player
-        std::map<int, int> totals;
-        for (const auto &p : players) {
-            totals[p.id()] = 0;
-        }
 
         // Iterate through each player's positions
         for (const auto &player : players) {
@@ -750,30 +770,40 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
                 const Move &move = pos.committedMove();
                 if (move.action == Move::Nonmove) continue;
 
-                int moveScore = move.effectiveScore();
-                totals[player.id()] += moveScore;
-
                 QBHistoryEntry *entry = [[QBHistoryEntry alloc] init];
                 entry.turn = pos.turnNumber();
                 entry.playerIndex = player.id();
                 entry.playerName = uvToNS(player.name());
-                // An exchange is hidden information: never reveal WHICH tiles were
-                // swapped (move.toString() would be e.g. "-AIIPU"). Show only the count,
-                // matching real Scrabble — and avoiding leaking a player's rack into the
-                // (serialized, cross-device) multiplayer history.
-                if (move.action == Move::Exchange || move.action == Move::BlindExchange) {
-                    int n = (int)move.tiles().length();
-                    entry.moveDescription = [NSString stringWithFormat:@"Exchanged %d tile%@", n, (n == 1 ? @"" : @"s")];
-                } else if (move.action == Move::Pass) {
-                    entry.moveDescription = @"Pass";  // not "-" (move.toString())
-                } else {
-                    entry.moveDescription = uvToNS(move.toString());
-                }
-                entry.score = moveScore;
-                entry.totalScore = totals[player.id()];
+                entry.moveDescription = describeMove(move, pos.board());
+                entry.score = move.effectiveScore();
+                entry.isEndBonus = (move.action == Move::UnusedTilesBonus);
                 [result addObject:entry];
+
+                // A game that ends on scoreless turns costs BOTH players their unplayed
+                // tiles, but Quackle records a move only for the last one to play. (When a
+                // player goes out instead, that player's rack is empty.) Add the other row,
+                // or that player's total would drop without explanation.
+                if (!entry.isEndBonus || pos.currentPlayer().rack().empty()) continue;
+                for (const auto &other : pos.players()) {
+                    if (other.id() == player.id()) continue;
+                    QBHistoryEntry *otherEntry = [[QBHistoryEntry alloc] init];
+                    otherEntry.turn = pos.turnNumber();
+                    otherEntry.playerIndex = other.id();
+                    otherEntry.playerName = uvToNS(other.name());
+                    otherEntry.moveDescription = describeMove(
+                        Move::createUnusedTilesBonus(other.rack().tiles(), -other.rack().score()), pos.board());
+                    otherEntry.score = -other.rack().score();
+                    otherEntry.isEndBonus = YES;
+                    [result addObject:otherEntry];
+                }
             }
         }
+
+        // Quackle counts on by one or two turns when the game ends. Unplayed tiles belong to
+        // the turn after the last move.
+        int lastTurn = 0;
+        for (QBHistoryEntry *entry in result) if (!entry.isEndBonus) lastTurn = std::max(lastTurn, entry.turn);
+        for (QBHistoryEntry *entry in result) if (entry.isEndBonus) entry.turn = lastTurn + 1;
 
         // Sort by turn number, then by player index (stable, name-collision-proof)
         [result sortUsingComparator:^NSComparisonResult(QBHistoryEntry *a, QBHistoryEntry *b) {
@@ -842,15 +872,15 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
                currentTurnNumber:(int)turnNumber
                         gameOver:(BOOL)gameOver {
     try {
-        delete _game;
+        [self discardGame];
         _game = new Game;
 
         // Set up players with saved scores
         PlayerList players;
         Player human(MARK_UV(nsToStd(name)), Player::HumanPlayerType, humanFirst ? 0 : 1);
         Player computer(MARK_UV("AI"), Player::ComputerPlayerType, humanFirst ? 1 : 0);
-        NormalPlayer *ai = new NormalPlayer(meanLoss, stdDev, MARK_UV("Intermediate"));
-        computer.setComputerPlayer(ai);
+        _computerPlayer = new NormalPlayer(meanLoss, stdDev, MARK_UV("Intermediate"));
+        computer.setComputerPlayer(_computerPlayer);
 
         int humanIdx = humanFirst ? 0 : 1;
         int aiIdx = humanFirst ? 1 : 0;
@@ -872,33 +902,23 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
         // Set the SCALAR position fields FIRST (before the fault-prone board work), so
         // that if board prep ever throws, bag/turn/scores stay consistent with the saved
         // game instead of the fresh values addPosition() seeded (bag=86, turn=1).
-        // Restore bag using LongLetterString (LetterString is fixed-length, max 40)
-        LongLetterString bagLong;
-        for (NSString *letter in bagTileLetters) {
-            LetterString encoded = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(letter)));
-            for (unsigned int i = 0; i < encoded.length(); ++i)
-                bagLong += encoded[i];
-        }
+        // Restore bag
         Bag restoredBag;
         restoredBag.clear();  // default constructor fills with 100 tiles; must clear first
-        restoredBag.toss(bagLong);
+        restoredBag.toss(decodeTiles(bagTileLetters));
         _game->currentPosition().setBag(restoredBag);
 
         // Restore player racks
         for (int i = 0; i < (int)racks.count && i < (int)_game->currentPosition().players().size(); ++i) {
-            NSArray<NSString *> *rackLetters = racks[i];
-            LetterString rackTiles;
-            for (NSString *letter in rackLetters) {
-                LetterString encoded = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(letter)));
-                rackTiles += encoded;
-            }
             int playerId = _game->currentPosition().players()[i].id();
-            _game->currentPosition().setPlayerRack(playerId, Rack(rackTiles), false);
+            _game->currentPosition().setPlayerRack(playerId, decodeRack(racks[i]), false);
         }
 
         int humanId = humanFirst ? 0 : 1;
         int aiId = humanFirst ? 1 : 0;
+        // Both of these: the turn, and "player on turn", by which the history is looked up.
         _game->currentPosition().setCurrentPlayer(humanTurn ? humanId : aiId);
+        _game->currentPosition().setPlayerOnTurn(humanTurn ? humanId : aiId);
         if (turnNumber > 0) _game->currentPosition().setTurnNumber(turnNumber);
         _game->currentPosition().setScorelessTurnsInARow(scorelessTurns);
         _game->currentPosition().setGameOver(gameOver);
@@ -957,10 +977,10 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
               humanTurn ? name : @"AI", scorelessTurns, gameOver ? @"YES" : @"NO");
     } catch (const std::exception &e) {
         NSLog(@"QuackleBridge: C++ exception in restoreGame: %s — discarding partial game", e.what());
-        delete _game; _game = nullptr;  // fail closed: never leave a half-restored game
+        [self discardGame];  // fail closed: never leave a half-restored game
     } catch (...) {
         NSLog(@"QuackleBridge: Unknown C++ exception in restoreGame — discarding partial game");
-        delete _game; _game = nullptr;
+        [self discardGame];
     }
 }
 
@@ -969,7 +989,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 - (void)startNewTwoHumanGameWithPlayer1:(NSString *)name1
                                 player2:(NSString *)name2 {
     try {
-        delete _game;
+        [self discardGame];
         _game = new Game;
 
         PlayerList players;
@@ -983,9 +1003,11 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 
         NSLog(@"QuackleBridge: New two-human game started — %@ vs %@", name1, name2);
     } catch (const std::exception &e) {
-        NSLog(@"QuackleBridge: C++ exception in startNewTwoHumanGame: %s", e.what());
+        NSLog(@"QuackleBridge: C++ exception in startNewTwoHumanGame: %s — discarding partial game", e.what());
+        [self discardGame];
     } catch (...) {
-        NSLog(@"QuackleBridge: Unknown C++ exception in startNewTwoHumanGame");
+        NSLog(@"QuackleBridge: Unknown C++ exception in startNewTwoHumanGame — discarding partial game");
+        [self discardGame];
     }
 }
 
@@ -1001,7 +1023,7 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
                          scorelessTurns:(int)scorelessTurns
                                gameOver:(BOOL)gameOver {
     try {
-        delete _game;
+        [self discardGame];
         _game = new Game;
 
         PlayerList players;
@@ -1021,31 +1043,20 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
         // that if board prep throws, bag/turn/scores stay consistent with the saved game
         // instead of the fresh values addPosition() seeded.
         // Restore bag
-        LongLetterString bagLong;
-        for (NSString *letter in bagTileLetters) {
-            LetterString encoded = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(letter)));
-            for (unsigned int i = 0; i < encoded.length(); ++i)
-                bagLong += encoded[i];
-        }
         Bag restoredBag;
         restoredBag.clear();
-        restoredBag.toss(bagLong);
+        restoredBag.toss(decodeTiles(bagTileLetters));
         _game->currentPosition().setBag(restoredBag);
 
         // Restore player racks
         for (int i = 0; i < (int)racks.count && i < (int)_game->currentPosition().players().size(); ++i) {
-            NSArray<NSString *> *rackLetters = racks[i];
-            LetterString rackTiles;
-            for (NSString *letter in rackLetters) {
-                LetterString encoded = QUACKLE_ALPHABET_PARAMETERS->encode(MARK_UV(nsToStd(letter)));
-                rackTiles += encoded;
-            }
             int playerId = _game->currentPosition().players()[i].id();
-            _game->currentPosition().setPlayerRack(playerId, Rack(rackTiles), false);
+            _game->currentPosition().setPlayerRack(playerId, decodeRack(racks[i]), false);
         }
 
         _game->currentPosition().setCurrentPlayer(currentIdx);
-        _game->currentPosition().setTurnNumber(turnNumber);
+        _game->currentPosition().setPlayerOnTurn(currentIdx);
+        if (turnNumber > 0) _game->currentPosition().setTurnNumber(turnNumber);
         _game->currentPosition().setScorelessTurnsInARow(scorelessTurns);
         _game->currentPosition().setGameOver(gameOver);
 
@@ -1096,10 +1107,10 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
               turnNumber, scorelessTurns, gameOver ? @"YES" : @"NO");
     } catch (const std::exception &e) {
         NSLog(@"QuackleBridge: C++ exception in restoreTwoHumanGame: %s — discarding partial game", e.what());
-        delete _game; _game = nullptr;  // fail closed: never leave a half-restored game
+        [self discardGame];  // fail closed: never leave a half-restored game
     } catch (...) {
         NSLog(@"QuackleBridge: Unknown C++ exception in restoreTwoHumanGame — discarding partial game");
-        delete _game; _game = nullptr;
+        [self discardGame];
     }
 }
 

@@ -16,6 +16,13 @@
  *  along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+/*
+ *  Modified for the QuackleScrabble app:
+ *  2026-12-23: addPosition() no longer passes the history to incrementTurn();
+ *              incrementTurn() refills the rack before it ends a game on
+ *              scoreless turns.
+ */
+
 #include <iostream>
 #include <sstream>
 
@@ -69,7 +76,16 @@ void Game::setPlayers(const PlayerList &list)
 void Game::addPosition()
 {
 	addClonePosition();
-	m_positions.lastPosition().incrementTurn(&history());
+
+	// The history argument is deliberately left out. With it, incrementTurn()
+	// re-derives how many tiles are in the bag and on the racks from running
+	// counters, and moves tiles from one rack to the other when they disagree.
+	// That is meant for game files whose racks are unknown. Here every rack is
+	// always known, and a game restored from a save has fresh counters that know
+	// nothing about the moves made before it was saved: near the end of such a
+	// game, tiles jumped from one rack to the other, so the player who went out
+	// got the wrong bonus, or the game did not end at all.
+	m_positions.lastPosition().incrementTurn();
 
 	m_positions.setCurrentLocation(m_positions.lastLocation());
 
@@ -147,7 +163,6 @@ Move Game::haveComputerPlay(ComputerPlayer *computerPlayer)
 	if (!computerPlayer)
 		computerPlayer = this->computerPlayer(currentPosition().currentPlayer().id());
 
-	UVcerr << "[haveComputerPlay] using player: " << computerPlayer->name() << " id=" << computerPlayer->id() << std::endl;
 	computerPlayer->setPosition(currentPosition());
 
 	Move move(computerPlayer->move());
@@ -861,6 +876,12 @@ bool GamePosition::incrementTurn(const History* history)
 		else
 			m_scorelessTurnsInARow = 0;
 
+		// Refill rack of player that just played. This comes before the check for
+		// a game that ends on scoreless turns: if the last of them is an exchange,
+		// the tiles that count against the player are the ones just drawn, not
+		// the ones just handed back.
+		replenishAndSetRack(remainingRack);
+
 		if (!m_gameOver)
 		{
 			if (QUACKLE_PARAMETERS->numberOfScorelessTurnsThatEndsGame() >= 0 && m_scorelessTurnsInARow >= QUACKLE_PARAMETERS->numberOfScorelessTurnsThatEndsGame() && !m_board.isEmpty())
@@ -873,9 +894,6 @@ bool GamePosition::incrementTurn(const History* history)
 				m_gameOver = true;
 			}
 		}
-
-		// refill rack of player that just played
-		replenishAndSetRack(remainingRack);
 
 		// now move onto next player
 		++m_currentPlayer;
