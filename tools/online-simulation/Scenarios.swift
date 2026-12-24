@@ -491,6 +491,29 @@ struct Scenario {
         check(await until(10) { areTogether(a, b) && a.isOnTurn }, "the opponent's move arrives")
     }
 
+    scenario("exchangeIsShown", "The opponent exchanges a tile, and later passes. The board does not show either.") {
+        var a = await open("A")
+        let b = await open("B")
+        await startGame(a, b, moves: 2)
+        check(b.engine.opponentsExchangeOrPass == nil, "there is nothing to say after a move with tiles")
+        b.exchangeOneTile()
+        check(await until(10) { a.isOnTurn }, "the exchange arrives")
+        check(a.engine.opponentsExchangeOrPass == "They exchanged 1 tile", "the player is told how many tiles")
+        check(b.engine.opponentsExchangeOrPass == nil, "the opponent is not")
+        a = await reopen(a)
+        let a2 = await open("A2")
+        for app in [a, a2] {
+            app.tapPlayOnline()
+            check(await until(10) { app.engine.opponentsExchangeOrPass == "They exchanged 1 tile" },
+                  "\(app.name) shows it after opening the app")
+        }
+        a.pass()
+        check(await until(10) { b.isOnTurn && b.engine.opponentsExchangeOrPass == "They passed" }, "a pass is shown, too")
+        await b.playBestMove()
+        check(await until(10) { areTogether(a, a2, b) && a.isOnTurn }, "the opponent's move arrives")
+        check(a.engine.opponentsExchangeOrPass == nil && a2.engine.opponentsExchangeOrPass == nil, "then it is gone")
+    }
+
     scenario("oldCopiesForLong", "Game Center sends the game from before our move for 40 seconds.") {
         let a = await open("A"), b = await open("B")
         await startGame(a, b, moves: 3)

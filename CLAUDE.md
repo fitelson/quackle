@@ -46,7 +46,7 @@ xcodebuild -project QuackleScrabble.xcodeproj -scheme QuackleScrabble -destinati
 ```
 
 - `ModelTests` (40): saved formats, Game History, the geometry of the board, the AI settings.
-- `EngineTests` (26): real games through `QuackleEngine` and the bridge, with restarts, the end of the game, and online games from the deal to the end.
+- `EngineTests` (28): real games through `QuackleEngine` and the bridge, with restarts, the end of the game, and online games from the deal to the end.
 - Run them in the simulator, not on the Mac: the tests run inside the app, and there that would be the real app with the player's own data.
 - There is one bridge per process, but each engine only waits for its own AI. `launch()` and `tearDown()` in `EngineTests` therefore let the AI finish before the next engine starts. Without that, the tests crashed now and then on a busy computer.
 - Nothing in the project tests the views.
@@ -125,6 +125,7 @@ Each changed file says at the top what was changed and when; the GPL asks for th
 - Tiles are moved with a `DragGesture` in the coordinate space "game" (defined in `GameView`), not with the system's drag and drop.
 - `BoardLayout` alone knows where the squares are, zoomed or not. The board is drawn with it, drops are looked up with it, and the opponent's tiles fly to where it says. It also limits panning. Do not calculate positions anywhere else: when three places did so, tiles landed in the wrong row.
 - `TurnActionsView` always has the same height, so that the board does not change its size when Submit appears.
+- At the start of a turn, `TurnActionsView` says if the opponent has just exchanged tiles or passed (`opponentsExchangeOrPass`), because the board does not show it: "They exchanged 3 tiles", or "The AI passed". The text comes from the last line of the move list, so it depends on the words in `describeMove`.
 - A drag can be cancelled by the system, for example by a call, without `onEnded`. The views then call `cancelDrag()`. After a normal end that does nothing.
 - `resetTransientInteractionState` ends whatever the player was in the middle of (a drag, an exchange, choosing a letter) when the turn ends, an exchange begins, or another position arrives.
 - During the opponent's turn in an online game, tiles may be placed to try out a move. Its score is shown, but it cannot be played. `scoreMoveStringIgnoringRack` ignores only the rack check.

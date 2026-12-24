@@ -17,7 +17,7 @@ You can have one game of each kind going on, and switch between them.
 - **Rack**: drag tiles to reorder them, or shuffle them
 - **Checked as you go**: a valid move turns green and an invalid one red, and Submit shows the score
 - **Blank tiles**: choose the letter from a grid
-- **Exchange** and **pass**
+- **Exchange** and **pass**: the other player is told that you passed, or how many tiles you exchanged, but not which ones
 - **Top Moves**: the 50 best moves for your rack
 - **History**: all moves of the game so far
 - **Game History**: every finished game against the AI or online, with the date, the opponent, the scores and the final board. It is synced between your own devices through iCloud.

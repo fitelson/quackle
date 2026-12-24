@@ -179,7 +179,8 @@ struct GameView: View {
 }
 
 /// What the player can do with the tiles they have chosen: play, exchange or take them back.
-/// After the game its result is shown here.
+/// Before they choose any, it says if the opponent has exchanged tiles or passed. After the game
+/// its result is shown here.
 struct TurnActionsView: View {
     @Environment(QuackleEngine.self) var engine
 
@@ -243,6 +244,9 @@ struct TurnActionsView: View {
                 .buttonStyle(.bordered)
             }
             .controlSize(.large)
+        } else if let text = engine.opponentsExchangeOrPass {
+            Text(text)
+                .font(.system(size: 16, weight: .semibold))
         }
     }
 

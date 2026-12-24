@@ -362,6 +362,23 @@ final class EngineTests: XCTestCase {
         XCTAssertFalse(engine.isExchangeMode)
     }
 
+    /// The AI has no move here, so it exchanges tiles or passes. The player is told, because the
+    /// board looks the same as before.
+    func testAIsExchangeOrPassIsShown() async throws {
+        try saveGame(rack: "HOUSEAV", aiRack: "BCDFGHK", words: [("QJX", 7, 7)], playersTurn: false)
+        var engine = try await launch()
+        XCTAssertNil(engine.opponentsExchangeOrPass)
+        try await wait(for: "the AI") { engine.isHumanTurn }
+        XCTAssertEqual(SavedTile.count(on: try savedGame().board), 3)
+        let shown = try XCTUnwrap(engine.opponentsExchangeOrPass)
+        XCTAssertNotNil(shown.range(of: "^The AI (passed|exchanged (1 tile|[2-7] tiles))$", options: .regularExpression), shown)
+
+        engine = try await launch()
+        XCTAssertEqual(engine.opponentsExchangeOrPass, shown, "still there after a restart")
+        engine.pass()
+        XCTAssertNil(engine.opponentsExchangeOrPass)
+    }
+
     /// The system can cancel a drag without saying so. The tile must not stay in the air.
     func testCancelledDrag() async throws {
         try saveGame(rack: "HOUSEQV", aiRack: "AEINRST")
@@ -742,6 +759,34 @@ final class EngineTests: XCTestCase {
 
         load(next, as: 1, matchID: "another", in: engine)
         XCTAssertFalse(engine.boardLayout.isZoomed)
+    }
+
+    func testOpponentsExchangeOrPassIsShown() async throws {
+        let engine = try await launch()
+        var sent: MultiplayerGameState?
+        engine.onMultiplayerMoveCommitted = { [unowned engine] in sent = engine.exportMultiplayerState() }
+        load(try onlineGame(racks: ["HOUSEQV", "AEINRST"], words: [("HI", 7, 7)]), as: 0, in: engine)
+        XCTAssertNil(engine.opponentsExchangeOrPass)
+        engine.exchangeTiles("QV")
+        XCTAssertNil(engine.opponentsExchangeOrPass, "only the other player is told")
+
+        // On Bob's device.
+        load(try XCTUnwrap(sent), as: 1, in: engine)
+        XCTAssertEqual(engine.opponentsExchangeOrPass, "They exchanged 2 tiles")
+        engine.exchangeTiles("A")
+        load(try XCTUnwrap(sent), as: 0, in: engine)
+        XCTAssertEqual(engine.opponentsExchangeOrPass, "They exchanged 1 tile")
+        engine.pass()
+        XCTAssertNil(engine.opponentsExchangeOrPass)
+        load(try XCTUnwrap(sent), as: 1, in: engine)
+        XCTAssertEqual(engine.opponentsExchangeOrPass, "They passed")
+        try place("8H (HI)S", in: engine)
+        engine.commitTentativeMove()
+        try await wait(for: "the move") { engine.moveHistory.count == 6 }
+        load(try XCTUnwrap(sent), as: 0, in: engine)
+        XCTAssertEqual(engine.board[7][9].letter, "S")
+        XCTAssertTrue(engine.isLocalPlayerTurn)
+        XCTAssertNil(engine.opponentsExchangeOrPass, "the board shows this move")
     }
 
     func testTryingOutAMoveDuringTheOpponentsTurn() async throws {

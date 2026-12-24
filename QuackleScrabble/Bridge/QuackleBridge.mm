@@ -146,7 +146,8 @@ static LetterString bingoFullWord(const Move &m, const Board &board) {
 // How a move is written in the history and in Top Moves. Letters that were already on the
 // board are in brackets, as in "8F (HOUSE)S"; blanks are lower case. `board` is the board
 // the move was played on, before the move. Never names exchanged tiles: the history of an
-// online game travels to the opponent's device.
+// online game travels to the opponent's device. The engine recognizes an exchange and a pass by
+// these words (opponentsExchangeOrPass).
 static NSString *describeMove(const Move &m, const Board &board) {
     switch (m.action) {
         case Move::Place:

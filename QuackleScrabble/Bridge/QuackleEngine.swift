@@ -860,6 +860,20 @@ class QuackleEngine {
         activeSheet = .history
     }
 
+    /// Tells the player that the opponent has just exchanged tiles or passed, because the board
+    /// does not show it. (In Scrabble the number of exchanged tiles is no secret, only which ones
+    /// they were.) Nil after any other move. It comes from the move list, so it is still there
+    /// after a restart and on the player's other devices.
+    var opponentsExchangeOrPass: String? {
+        guard isLocalPlayerTurn, !isGameOver, let last = moveHistory.last, last.playerIndex != localIndex else { return nil }
+        let opponent = gameMode == .ai ? "The AI" : "They"
+        switch last.moveDescription {  // written by describeMove in the bridge
+        case "Pass": return "\(opponent) passed"
+        case let text where text.hasPrefix("Exchanged "): return "\(opponent) \(text.lowercased())"
+        default: return nil
+        }
+    }
+
     // MARK: - Top Moves
 
     func generateTopMoves() {
